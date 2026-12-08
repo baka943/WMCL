@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """玩家皮肤 → 像素头像。
 
 只取正脸 8×8（含帽子/外层叠加），用半块字符 ▀ 渲染成 8 列 × 4 行：

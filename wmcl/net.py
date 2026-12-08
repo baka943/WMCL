@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """下载层：镜像改写、SHA1 校验、断点续传、自适应并发、失败回退。
 
 并发策略（v1.14）：

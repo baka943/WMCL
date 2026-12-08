@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """极简终端绘制：自己拼 ANSI 转义序列，不管终端能力库。
 
 - 不用 curses / terminfo，类 Unix 终端（foot、kitty、alacritty、xterm）通用

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """命令行入口：python -m wmcl <命令>。"""
 from __future__ import annotations
 

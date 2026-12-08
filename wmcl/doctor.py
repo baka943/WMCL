@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """环境体检：内存 / Java / 库完整性 / 磁盘 / Wayland 环境变量。
 
 面向老机器（8G 内存 + HD4600）设计的「启动前先看一眼」工具，

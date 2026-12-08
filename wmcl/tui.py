@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """WMCL 终端界面：自绘 ANSI 三栏布局（不依赖 curses）。
 
 布局（btop 风格，三块带标题的框）

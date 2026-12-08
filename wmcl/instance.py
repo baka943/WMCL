@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """实例级配置：一个实例 = instances/<目录名>/，指向 versions/<版本 id>。
 
 同一个版本可以开多份实例（生存服 / 红石测试 / 模组服），各自有独立的 gameDir

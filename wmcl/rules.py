@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """规则过滤（os / arch / features）与版本 JSON 合并。"""
 from __future__ import annotations
 

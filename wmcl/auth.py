@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """微软正版登录（OAuth 2.0 设备码流程）→ Xbox Live → Minecraft Services。
 
 设备码流程不需要本地回调端口、不需要打开浏览器，纯终端/原生 Wayland 下最省事。

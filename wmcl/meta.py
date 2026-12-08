@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """版本元数据：原版 / Fabric / NeoForge 列表，以及 inheritsFrom 的递归解析。"""
 from __future__ import annotations
 

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """JDK 供给：按版本要求挑 Java，缺了自动下载到 runtime/jdk-<major>。
 
 规则：

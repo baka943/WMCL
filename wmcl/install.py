@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """安装：原版（client jar / libraries / assets），以及共用的库下载逻辑。"""
 from __future__ import annotations
 

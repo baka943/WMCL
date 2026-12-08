@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """把 noctalia 的配色接进 WMCL。
 
 noctalia（v5）负责算颜色：壁纸取色、社区 palette、自定义 palette 都行。

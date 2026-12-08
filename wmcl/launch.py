@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """启动：classpath 组装、natives 解压、参数占位符替换、进程环境。"""
 from __future__ import annotations
 

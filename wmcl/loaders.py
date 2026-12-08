@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """加载器安装：Fabric（profile json）与 NeoForge（installer.jar + processor）。
 
 NeoForge 的关键点：官方 installer.jar 里自带 install_profile.json 与 version.json，

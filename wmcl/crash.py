@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """崩溃日志摘要：把 latest.log / crash-reports 里真正有用的几十行挑出来。"""
 from __future__ import annotations
 

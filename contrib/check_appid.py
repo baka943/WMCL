@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """查一个 client_id 在 Minecraft 那边的状态。
 
 Mojang 没有提供查询接口，唯一权威的判据就是「拿这个 client_id 真走一遍」：

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """路径、镜像源、本地设置。
 
 数据目录优先级：

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Maven 坐标解析与解析到文件。NeoForge 的 processor 完全依赖这一层。"""
 from __future__ import annotations
 

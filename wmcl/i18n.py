@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """界面语言：中文写死在代码里，英文查表。
 
 为什么这么干：整个 TUI 的文案都在 `t()` 里，中文就是源码里的原文，
