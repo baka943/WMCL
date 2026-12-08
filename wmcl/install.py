@@ -1,0 +1,196 @@
+"""安装：原版（client jar / libraries / assets），以及共用的库下载逻辑。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+
+from . import instance
+from .config import EP, Paths
+from .maven import Coord
+from .net import Downloader, Task, human
+from .rules import libraries_for
+
+
+# ---------------------------------------------------------------- 库文件
+
+def _lib_task(lib: dict, skip: set[str] | None = None) -> Task | None:
+    """把一条 library 转成下载任务；有 downloads.artifact 用它，没有就用 maven 坐标。"""
+    art = (lib.get("downloads") or {}).get("artifact")
+    if art:
+        if skip and art["path"] in skip:
+            return None
+        return Task(url=art["url"], dest=Paths.libraries / art["path"],
+                    sha1=art.get("sha1"), size=art.get("size"))
+    name = lib.get("name")
+    if not name:
+        return None
+    try:
+        coord = Coord.parse(name)
+    except ValueError:
+        return None
+    if skip and coord.path in skip:
+        return None
+    return Task(url=EP["maven"].format(path=coord.path),
+                dest=Paths.libraries / coord.path)
+
+
+def install_libraries(version: dict, dl: Downloader, skip: set[str] | None = None,
+                      progress=None) -> None:
+    tasks = []
+    for lib in libraries_for(version):
+        t = _lib_task(lib, skip)
+        if t:
+            tasks.append(t)
+    # 去重（同 path 只下一次）
+    seen, uniq = set(), []
+    for t in tasks:
+        if str(t.dest) in seen:
+            continue
+        seen.add(str(t.dest))
+        uniq.append(t)
+    total = sum(t.size or 0 for t in uniq)
+    print(f"  库文件 {len(uniq)} 个 / {human(total)}，开始下载…")
+    t0 = time.time()
+    dl.download_many(uniq, "libraries", progress)
+    dt = max(1e-6, time.time() - t0)
+    print(f"  库文件完成：{dt:.0f}s（{human(total / dt)}/s，"
+          f"峰值并发 {dl.stats.get('peak_workers', 0)}）")
+
+
+# ---------------------------------------------------------------- 资源文件
+
+PACKAGE_SHA1 = re.compile(r"/v1/packages/([0-9a-f]{40})/")
+
+
+def _load_asset_index(version: dict, dl: Downloader, refetch: bool = False) -> dict:
+    """读资源索引；没有/要求重拉时联网取，并用 URL 里的 sha1 校验（防镜像缓存过期）。"""
+    idx_meta = version["assetIndex"]
+    idx_id = idx_meta["id"]
+    idx_path = Paths.assets / "indexes" / f"{idx_id}.json"
+    if refetch or not idx_path.exists():
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        url = idx_meta["url"]
+        m = PACKAGE_SHA1.search(url)
+        # 官方 URL 里带着索引自身的 sha1：镜像那份对不上就说明是过期副本，直接不用
+        data = dl.get_bytes_verified(url, sha1=m.group(1) if m else None,
+                                     candidates=dl.mirrorize(url))
+        idx_path.write_text(data.decode("utf-8"), "utf-8")
+    return json.loads(idx_path.read_text("utf-8"))
+
+
+def _asset_tasks(index: dict, names: list[str] | None = None) -> tuple[list[Task], int, int]:
+    """索引 → 下载任务。按 hash 去重（同一个对象常被好几个名字引用）。"""
+    objects = index["objects"]
+    want = (objects.items() if names is None
+            else ((n, objects[n]) for n in names if n in objects))
+    tasks: list[Task] = []
+    skipped = 0
+    total = 0
+    seen: set[str] = set()
+    for name, obj in want:
+        h = obj["hash"]
+        if len(h) != 40:
+            continue  # 索引坏了，别拿它拼地址
+        if h in seen:
+            continue
+        seen.add(h)
+        dest = Paths.assets / "objects" / h[:2] / h
+        if dest.exists() and dest.stat().st_size == obj["size"]:
+            skipped += 1
+            continue
+        total += obj["size"]
+        tasks.append(Task(
+            url=f"https://resources.download.minecraft.net/{h[:2]}/{h}",
+            dest=dest, sha1=h, size=obj["size"], name=name,
+        ))
+    return tasks, skipped, total
+
+
+def install_assets(version: dict, dl: Downloader, progress=None) -> None:
+    """下载资源对象。单个对象缺失不再让整个安装失败（缺一个音效不该拦住启动）。"""
+    if not version.get("assetIndex"):
+        return
+    if os.environ.get("WMCL_SKIP_ASSETS"):  # 调试/CI 时可跳过巨大的资源包
+        print("  跳过资源文件（WMCL_SKIP_ASSETS）")
+        return
+
+    index = _load_asset_index(version, dl)
+    print(f"  资源索引 {version['assetIndex']['id']}：{len(index['objects'])} 个对象")
+    tasks, skipped, total = _asset_tasks(index)
+    print(f"  资源文件 {len(tasks)} 个待下载 / {human(total)}（已有 {skipped} 个，跳过）")
+    if not tasks:
+        return
+
+    t0 = time.time()
+    try:
+        dl.download_many(tasks, "assets", progress)
+    except Exception as exc:
+        failed = [t for t, _ in dl.failed]
+        names = [t.name for t in failed if t.name]
+        print(f"  [warn] {len(failed)} 个资源下载失败：{exc}")
+        # 常见原因：本地索引缓存是旧的（镜像曾给过过期副本），里面留着服务器上根本
+        # 不存在的 hash。删缓存、按 URL 里的 sha1 重拉一遍，只补下真实存在的条目。
+        try:
+            fresh = _load_asset_index(version, dl, refetch=True)
+            real = [n for n in names if n in fresh["objects"]]
+            ghost = [n for n in names if n not in fresh["objects"]]
+            if ghost:
+                print(f"  [warn] 索引已刷新，{len(ghost)} 个条目在官方索引里不存在，忽略："
+                      + "、".join(ghost[:3]))
+            dl.failed = []
+            if real:
+                retry, _, _ = _asset_tasks(fresh, real)
+                if retry:
+                    print(f"  重新拉索引后补下 {len(retry)} 个…")
+                    dl.download_many(retry, "assets", progress)
+        except Exception as exc2:
+            print(f"  [warn] 重拉索引失败：{exc2}")
+        still = [t for t, _ in dl.failed]
+        if still:
+            for t in still[:5]:
+                print(f"  [warn] 缺失：{t.name or t.dest.name}（{t.sha1}）")
+            print(f"  [warn] 共 {len(still)} 个对象缺失，游戏仍可启动，"
+                  "缺的可能显示为紫黑方块或没声音。")
+
+    dt = max(1e-6, time.time() - t0)
+    peak = dl.stats.get("peak_workers", 0)
+    rate = human(total / dt) + "/s" if total else "-"
+    print(f"  资源下载完成：{human(total)} / {dt:.0f}s（{rate}，峰值并发 {peak}）")
+
+
+# ---------------------------------------------------------------- 原版
+
+def install_vanilla(vid: str, dl: Downloader, meta, progress=None,
+                    make_instance: bool = True) -> dict:
+    """安装原版：json + client jar + libraries + assets。返回展平后的版本描述。
+
+    make_instance=False 时只装版本文件、不建实例：装 Fabric/NeoForge 时原版只是
+    它继承的底座，建出实例来就会在列表里多一个用不上的「1.21.1」。
+    """
+    Paths.ensure()
+    version = meta.resolve(vid)
+    vdir = Paths.versions / vid
+    vdir.mkdir(parents=True, exist_ok=True)
+
+    # 1) client jar
+    jar = vdir / f"{vid}.jar"
+    downloads = version.get("downloads", {}).get("client")
+    if downloads and not jar.exists():
+        print(f"下载客户端 jar：{vid}")
+        dl.download(Task(url=EP["client_jar"].format(id=vid), dest=jar,
+                         sha1=downloads.get("sha1"), size=downloads.get("size")))
+    # 2) libraries
+    install_libraries(version, dl, progress=progress)
+    # 3) assets
+    install_assets(version, dl, progress=progress)
+    # 4) 确保版本 json 落盘（供启动器读取）
+    vdir.joinpath(f"{vid}.json").write_text(
+        json.dumps(meta.version_json(vid), ensure_ascii=False), "utf-8")
+    print(f"原版 {vid} 安装完成："
+          f"{human(sum(p.stat().st_size for p in vdir.rglob('*') if p.is_file()))}")
+    # 5) 实例配置：instances/<vid>/instance.json
+    if make_instance:
+        print(f"实例配置：{instance.ensure(vid)}")
+    return version

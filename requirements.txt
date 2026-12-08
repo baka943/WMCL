@@ -1,0 +1,3 @@
+# WMCL 没有任何第三方依赖，只要 Python 3.10+。
+# TUI 是自绘 ANSI（wmcl/ansi.py），不用 curses、不用 terminfo、不用 Qt。
+# 这个文件留着只是为了兼容 `pip install -r requirements.txt` 的老习惯。

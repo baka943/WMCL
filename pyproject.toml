@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wmcl"
+dynamic = ["version"]
+description = "WMCL — independent third-party launcher for Minecraft: Java Edition (CLI + ANSI TUI)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+keywords = ["minecraft", "launcher", "tui", "bmclapi"]
+dependencies = []
+
+[project.scripts]
+wmcl = "wmcl.cli:main"
+
+# 版本只有一个来源：wmcl/__init__.py 的 __version__。
+# 少了这一段，dynamic = ["version"] 解不出来，构建出来的包会变成 wmcl-0.0.0。
+[tool.setuptools.dynamic]
+version = { attr = "wmcl.__version__" }
+
+[tool.setuptools]
+packages = ["wmcl"]

@@ -1,0 +1,9 @@
+{
+  "title": "{{ colors.primary.default.hex }}",
+  "accent": "{{ colors.secondary.default.hex }}",
+  "ok": "{{ colors.tertiary.default.hex }}",
+  "warn": "{{ colors.tertiary.default.hex | lighten 20 }}",
+  "err": "{{ colors.error.default.hex }}",
+  "muted": "{{ colors.outline.default.hex }}",
+  "label": "{{ colors.on_surface.default.hex }}"
+}

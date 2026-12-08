@@ -1,0 +1,25 @@
+#!/bin/sh
+# WMCL 命令入口。可以直接跑，也可以符号链接到 ~/.local/bin/wmcl：
+#   ln -sf "$PWD/bin/wmcl" ~/.local/bin/wmcl
+# 用 WMCL_PYTHON 指定解释器（默认 python3）。
+
+# 解析符号链接，找到真实脚本位置（兼容 macOS 没有 readlink -f）
+target=$0
+while [ -L "$target" ]; do
+    dir=$(cd -P "$(dirname "$target")" >/dev/null 2>&1 && pwd)
+    target=$(readlink "$target")
+    case $target in
+        /*) ;;
+        *) target="$dir/$target" ;;
+    esac
+done
+ROOT=$(cd -P "$(dirname "$target")/.." >/dev/null 2>&1 && pwd)
+
+if [ ! -d "$ROOT/wmcl" ]; then
+    echo "wmcl: 找不到程序目录（$ROOT/wmcl），项目被移动了？重跑 install.sh" >&2
+    exit 1
+fi
+
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+exec "${WMCL_PYTHON:-python3}" -m wmcl "$@"

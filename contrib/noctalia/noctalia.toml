@@ -1,0 +1,29 @@
+# 让 noctalia 接管 WMCL 的终端配色
+#
+# 1) 把这个文件里的 [theme.templates.user.wmcl] 段粘到 noctalia 的配置里
+#    （~/.config/noctalia/config.toml 或 ~/.local/state/noctalia/settings.toml 中
+#    你自己手写的那份；GUI 保存的设置里没有手改的段），
+#    或直接 `noctalia config` 打开的那份。
+# 2) 把 wmcl-palette.json 放到 ~/.config/noctalia/templates/wmcl-palette.json
+# 3) 在 WMCL 的 settings.json 里写 "theme": "noctalia"
+# 4) 换壁纸/换 palette 后 noctalia 会重新渲染一次：
+#    printf '' > ~/.config/wmcl/palette.json 不行，直接等它触发即可；
+#    手动触发：noctalia theme --list-templates  或重开一次 noctalia-shell，
+#    WMCL 界面里 1.5 秒内自动跟上（也可按 Ctrl-R）。
+#
+# ok / warn 用的是对称色 tertiary（M3 里没有真正意义上的绿/黄）。
+# 想要"真绿/真黄"，取消下面 custom_colors 的注释，它们会被 noctalia
+# 按当前 palette 调色后再给模板用（blend = true 默认开）。
+
+[theme.templates.user.wmcl]
+input_path = "$XDG_CONFIG_HOME/noctalia/templates/wmcl-palette.json"
+output_path = "$XDG_CONFIG_HOME/wmcl/palette.json"
+requires_path = "$HOME/.local/share/wmcl/settings.json"
+
+# [theme.templates.custom_colors]
+# success = "#22c55e"
+# warning = "#f59e0b"
+#
+# 用了 custom_colors 就把上面模板里的 ok / warn 换成：
+#   "ok":   "{{ colors.success.default.hex }}",
+#   "warn": "{{ colors.warning.default.hex }}",
