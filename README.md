@@ -7,6 +7,8 @@ Microsoft 没有任何隶属、赞助或背书关系。
 > associated with Mojang Studios, Microsoft Corporation, or any of their subsidiaries.
 > “Minecraft” is a trademark of Mojang Synergies AB.
 
+Contact: **gzmn@vip.qq.com**
+
 只做三件事，边界写清楚：
 
 - **只启动用户本人拥有的游戏。** 登录只走 Microsoft 官方账号（OAuth 设备码 → Xbox Live → XSTS →
@@ -1250,3 +1252,22 @@ v1.3 追加验证：内置 client_id 请求设备码返回 `user_code`（900s �
 - **读取 / 导入 Prism 实例**：解析 `instance.cfg`，把 `libraries`、`assets` 指过去，省一次下载。
 - **Modrinth 安装 mod**：`api.modrinth.com/v2/project/{slug}/version` 拿文件，丢进 `instances/<id>/mods`。
 - **多实例独立目录**：现在 `instances/<版本id>/` 已隔离，进一步可让每个实例有自己的 `mods/saves`。
+
+---
+
+## 10. 许可证与法律文件
+
+- `LICENSE` — GNU GPL v3.0 or later，覆盖全部源代码。每个 `.py` 文件头都有一行
+  `SPDX-License-Identifier: GPL-3.0-or-later`。
+- `TRADEMARK.md` — WMCL 的名字、图标、视觉标识**不在** GPL 授权范围内，fork 必须换成自己的品牌。
+- `TERMS.md` — 独立第三方声明、用户义务（必须拥有游戏）、无担保条款、变更披露方式。
+- `PRIVACY.md` — 本地存了什么（`accounts.json` 0600、缓存、配置）、请求发往哪些域名、
+  明确不收集什么（密码 / cookie / 验证码 / 遥测）。
+
+对外填写 OAuth 同意页或 AppID 表单时，这三个 URL 直接指过来：
+
+```
+Home page URL          → 仓库首页
+Terms of service URL   → .../blob/main/TERMS.md
+Privacy statement URL  → .../blob/main/PRIVACY.md
+```
