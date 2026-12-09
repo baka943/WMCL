@@ -207,108 +207,131 @@ def cmd_logout(args) -> int:
 # ---------------------------------------------------------------- 实例配置
 
 def cmd_instance(args) -> int:
+    """`wmcl instance` 子命令分发：list / new / rm / rename / clone / show / edit / set。"""
     if args.action == "list":
-        rows = instance_cfg.list_all()
-        if not rows:
-            print("还没有实例：wmcl install <版本> 会自动建一个")
-            return 0
-        print("  " + _pad("实例目录", 26) + _pad("版本", 22) + _pad("显示名", 16) + "内存")
-        for r in rows:
-            inst = instance_cfg.load(r["dir"])
-            lo, hi = inst.get("memory_min"), inst.get("memory_max")
-            mem = f"{lo or '?'}~{hi or '?'}M" if (lo or hi) else "全局"
-            mark = "" if (Paths.versions / r["version"] / f"{r['version']}.json").exists() \
-                else "  ← 版本不存在"
-            print("  " + _pad(r["dir"], 26) + _pad(r["version"], 22)
-                  + _pad(r["name"], 16) + mem + mark)
-        return 0
-
+        return _instance_list()
     if args.action == "new":
-        version = args.vid
-        if not version:
-            print("用法：wmcl instance new <版本 id> [实例名]")
-            print("例如：wmcl instance new 1.21.1 生存服")
-            return 2
-        try:
-            p = instance_cfg.new(version, args.inst_name)
-        except (FileNotFoundError, FileExistsError, ValueError) as exc:
-            print(exc)
-            return 2
-        print(f"实例已创建：{p}")
-        print(f"启动：python3 -m wmcl launch {p.parent.name}")
-        return 0
+        return _instance_new(args)
 
     vid = args.vid
-    vdir = Paths.instances / vid
-    if not vdir.exists():
+    if not (Paths.instances / vid).exists():
         if (Paths.versions / vid / f"{vid}.json").exists():
             print(f"还没有名为 {vid} 的实例；wmcl instance new {vid} 可直接建一个")
         else:
             print(f"实例不存在：{vid}（先安装对应版本）")
         return 2
 
-    if args.action == "rm":
-        try:
-            mb = instance_cfg.size_of(vid) / 1024 / 1024
-        except OSError:
-            mb = 0
-        print(f"实例 {vid} 占用 {mb:.1f} MB（含存档/mods/日志，删了不进回收站）")
-        if not args.yes:
-            if not sys.stdin.isatty():
-                print("非交互环境请加 --yes")
-                return 2
-            try:
-                ans = input(f"确认删除 {vid}？输入 yes 继续：")
-            except EOFError:
-                return 2
-            if ans.strip().lower() != "yes":
-                print("已取消")
-                return 1
-        try:
-            instance_cfg.remove(vid)
-        except (FileNotFoundError, OSError) as exc:
-            print(exc)
-            return 2
-        print(f"已删除实例 {vid}")
+    handler = {
+        "rm": _instance_rm,
+        "rename": _instance_rename,
+        "clone": _instance_clone,
+        "show": _instance_show,
+        "edit": _instance_edit,
+        "set": _instance_set,
+    }[args.action]
+    return handler(vid, args)
+
+
+def _instance_list() -> int:
+    rows = instance_cfg.list_all()
+    if not rows:
+        print("还没有实例：wmcl install <版本> 会自动建一个")
         return 0
+    print("  " + _pad("实例目录", 26) + _pad("版本", 22) + _pad("显示名", 16) + "内存")
+    for r in rows:
+        inst = instance_cfg.load(r["dir"])
+        lo, hi = inst.get("memory_min"), inst.get("memory_max")
+        mem = f"{lo or '?'}~{hi or '?'}M" if (lo or hi) else "全局"
+        # 版本目录被人删过就标出来，不然启动时才莫名其妙失败
+        has_ver = (Paths.versions / r["version"] / f"{r['version']}.json").exists()
+        print("  " + _pad(r["dir"], 26) + _pad(r["version"], 22)
+              + _pad(r["name"], 16) + mem + ("" if has_ver else "  ← 版本不存在"))
+    return 0
 
-    if args.action == "rename":
-        new = args.inst_name or args.name
-        if not new:
-            print("用法：wmcl instance rename <旧实例名> <新实例名>")
+
+def _instance_new(args) -> int:
+    if not args.vid:
+        print("用法：wmcl instance new <版本 id> [实例名]")
+        print("例如：wmcl instance new 1.21.1 生存服")
+        return 2
+    try:
+        p = instance_cfg.new(args.vid, args.inst_name)
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        print(exc)
+        return 2
+    print(f"实例已创建：{p}")
+    print(f"启动：python3 -m wmcl launch {p.parent.name}")
+    return 0
+
+
+def _instance_rm(vid: str, args) -> int:
+    try:
+        mb = instance_cfg.size_of(vid) / 1024 / 1024
+    except OSError:
+        mb = 0
+    print(f"实例 {vid} 占用 {mb:.1f} MB（含存档/mods/日志，删了不进回收站）")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("非交互环境请加 --yes")
             return 2
         try:
-            p3 = instance_cfg.rename(vid, new)
-        except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
-            print(exc)
+            ans = input(f"确认删除 {vid}？输入 yes 继续：")
+        except EOFError:
             return 2
-        print(f"已改名为 {p3.name}（版本 {instance_cfg.version_of(p3.name)}）")
-        return 0
+        if ans.strip().lower() != "yes":
+            print("已取消")
+            return 1
+    try:
+        instance_cfg.remove(vid)
+    except (FileNotFoundError, OSError) as exc:
+        print(exc)
+        return 2
+    print(f"已删除实例 {vid}")
+    return 0
 
-    if args.action == "clone":
-        name = args.inst_name or args.name
-        try:
-            p2 = instance_cfg.clone(vid, name)
-        except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
-            print(exc)
-            return 2
-        print(f"已复制到 {p2.name}（版本 {instance_cfg.version_of(p2.name)}）")
-        return 0
 
-    if args.action == "show":
-        data = instance_cfg.load(vid)
-        print(f"配置文件：{instance_cfg.path(vid)}")
-        print(json.dumps(data, ensure_ascii=False, indent=2) if data
-              else "(尚未创建；wmcl instance edit 会生成)")
-        return 0
+def _instance_rename(vid: str, args) -> int:
+    new = args.inst_name or args.name
+    if not new:
+        print("用法：wmcl instance rename <旧实例名> <新实例名>")
+        return 2
+    try:
+        p = instance_cfg.rename(vid, new)
+    except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+        print(exc)
+        return 2
+    print(f"已改名为 {p.name}（版本 {instance_cfg.version_of(p.name)}）")
+    return 0
 
-    if args.action == "edit":
-        if not instance_cfg.path(vid).exists():
-            instance_cfg.write_template(vid)
-        editor = os.environ.get("EDITOR", "nano")
-        return subprocess.call([editor, str(instance_cfg.path(vid))])
 
-    # set
+def _instance_clone(vid: str, args) -> int:
+    name = args.inst_name or args.name
+    try:
+        p = instance_cfg.clone(vid, name)
+    except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+        print(exc)
+        return 2
+    print(f"已复制到 {p.name}（版本 {instance_cfg.version_of(p.name)}）")
+    return 0
+
+
+def _instance_show(vid: str, args) -> int:
+    data = instance_cfg.load(vid)
+    print(f"配置文件：{instance_cfg.path(vid)}")
+    print(json.dumps(data, ensure_ascii=False, indent=2) if data
+          else "(尚未创建；wmcl instance edit 会生成)")
+    return 0
+
+
+def _instance_edit(vid: str, args) -> int:
+    if not instance_cfg.path(vid).exists():
+        instance_cfg.write_template(vid)
+    editor = os.environ.get("EDITOR", "nano")
+    return subprocess.call([editor, str(instance_cfg.path(vid))])
+
+
+def _instance_set(vid: str, args) -> int:
+    """改单个字段：版本 / 显示名 / 内存 / 额外 JVM / 环境变量 / Java / 窗口。"""
     data = instance_cfg.load(vid)
     if args.ver:
         v = args.ver.strip()
@@ -370,7 +393,8 @@ def cmd_tui(args) -> int:
     return tui_main()
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    """全部子命令的参数定义集中在这里；加一个命令只改这一处，main 保持短。"""
     p = argparse.ArgumentParser(prog="wmcl",
                                 description="WMCL — 第三方 Minecraft: Java Edition 启动器（零依赖，BMCLAPI 优先）")
     p.add_argument("--version", action="version",
@@ -458,9 +482,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--yes", action="store_true", help="rm 时跳过确认")
     s.set_defaults(func=cmd_instance)
 
-    # --extra-jvm 后面必然跟一串以 - 开头的 JVM 参数，argparse 会把它们当选项。
-    # 统一折成 --extra-jvm=...，让 `wmcl instance set x --extra-jvm "-Xss4m -XX:+UseG1GC"` 能用。
-    raw = list(sys.argv[1:] if argv is None else argv)
+    return p
+
+
+def _normalize_argv(raw: list[str]) -> list[str]:
+    """把 `--extra-jvm "-Xss4m ..."` 折成 `--extra-jvm=...`。
+
+    后面那一串必然以 - 开头，argparse 会把它们当成新选项，这里先粘起来。
+    """
     fixed: list[str] = []
     i = 0
     while i < len(raw):
@@ -470,8 +499,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         fixed.append(raw[i])
         i += 1
+    return fixed
 
-    args = p.parse_args(fixed)
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(
+        _normalize_argv(list(sys.argv[1:] if argv is None else argv)))
     config.migrate_legacy_root()
     Paths.ensure()
     created = config.ensure_settings()

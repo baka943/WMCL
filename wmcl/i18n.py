@@ -132,14 +132,14 @@ EN: dict[str, str] = {
         "The version folder is gone, launching will fail. Press E and fix `version` "
         "in instance.json; `wmcl list` shows what is installed.",
     "JVM 参数": "JVM args",
-    " …还有 {n} 行": " …{n} more lines",
-    " （没有额外参数）": " (no extra args)",
+    "…还有 {n} 行": "…{n} more lines",
+    "（没有额外参数）": "(no extra args)",
     "（空，跟全局）": "(empty, follows global)",
     "内容": "Content",
     "存档{n}": "saves {n}",
     "模组{n}": "mods {n}",
     "包{n}": "packs {n}",
-    " 日志 {when}": " log {when}",
+    "日志 {when}": "log {when}",
     "无": "none",
     "目录": "Folder",
     "最近日志": "Recent log",
@@ -190,7 +190,6 @@ EN: dict[str, str] = {
     "新建实例": "New instance",
     "选游戏版本": "Game version",
     "输入可过滤，回车选定；没有列表就直接输版本 id": "Type to filter, Enter to pick",
-    "请选择游戏版本": "Choose a game version",
     "加载器": "Loader",
     "原版（不装加载器）": "Vanilla (no loader)",
     "想装模组就选 Fabric 或 NeoForge": "Pick Fabric or NeoForge for mods",
@@ -208,6 +207,7 @@ EN: dict[str, str] = {
 
     # ---- 向导 / 选择器
     "请选择游戏版本": "Choose a game version",
+    "正在拉取版本列表…": "Fetching version list…",
     "游戏版本 id": "Game version id",
     "输入可过滤": "type to filter",
     "输入可过滤，回车选定": "type to filter, Enter to pick",

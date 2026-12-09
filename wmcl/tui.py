@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__, auth, config, crash as crash_mod, i18n, instance as instance_cfg, java as java_mod, skin
@@ -150,6 +151,105 @@ def _rel_time(seconds: float) -> str:
     return i18n.tf("{n} 天前", n=seconds // 86400)
 
 
+@dataclass(slots=True)
+class _InstanceView:
+    """右栏要展示的实例状态：一次读盘算好，六段共用。
+
+    以前这些字段散在 _right_body 开头几十行里，和排版混在一起；
+    抽出来以后「取数据」和「画布局」各自独立，加一栏也不用动别的段。
+    """
+
+    name: str
+    ver: str
+    vpath: Path
+    game: Path
+    log: Path
+    parent: str | None
+    jar_ok: bool
+    has_version: bool
+    mem: str
+    argv: list[str]
+    env: dict[str, str]
+    window: str
+    java: str
+    java_style: int
+
+
+# 新建实例时的加载器选项：显示名 → CLI 子命令里的种类
+_LOADERS = (
+    ("原版（不装加载器）", "vanilla"),
+    ("Fabric", "fabric"),
+    ("NeoForge", "neoforge"),
+)
+
+# 主界面键位表：键 → 方法名。加一个快捷键只要加一行，不用在 elif 链里找位置
+_MAIN_KEYS = {
+    ENTER: "act_launch",
+    "m": "enter_mods",
+    "N": "act_new",
+    "n": "act_new",
+    "C": "act_clone",
+    "D": "act_delete",
+    "r": "act_rename",
+    "e": "act_settings",
+    "E": "act_edit",
+    "a": "act_accounts",
+    "L": "_login",
+    "d": "act_doctor",
+    "c": "act_crash",
+    "l": "_open_instance_dir",
+    "h": "_already_home",
+    CTRL_R: "_reload",
+}
+
+
+class _Rows:
+    """框内竖排写入器：光标只往下走，越界之后所有写入静默丢弃。
+
+    以前每写一行都要 `if y > max_y: return`，一个 140 行的函数里重复十几次，
+    真正的内容被判断语句切碎。把 y 收进对象以后，分段方法只回答「写什么」，
+    「还画得下吗」由这里统一处理。
+    """
+
+    __slots__ = ("tui", "x", "y", "w", "max_y")
+
+    def __init__(self, tui: TUI, x: int, y: int, w: int, max_y: int) -> None:
+        self.tui, self.x, self.y, self.w, self.max_y = tui, x, y, w, max_y
+
+    @property
+    def room(self) -> bool:
+        return self.w > 0 and self.y <= self.max_y
+
+    def line(self, text: str, style: int = 0, indent: str = " ") -> None:
+        """一行文本，默认缩进一格；不缩进就传 indent=""。"""
+        if self.room:
+            self.tui.scr.put(self.x, self.y, clip(indent + text, self.w), style)
+        self.y += 1
+
+    def kv(self, key: str, val: str, style: int = 0, key_w: int = 5) -> None:
+        """左键右值，键列宽度由调用方算好传进来。"""
+        if self.room:
+            self.tui.scr.put(self.x, self.y, fit(key, key_w), MUTED)
+            self.tui.scr.put(self.x + key_w, self.y,
+                             clip(val, max(0, self.w - key_w)), style)
+        self.y += 1
+
+    def section(self, title: str) -> None:
+        """小节标题 + 延伸线，画完换下一行。"""
+        if self.room:
+            self.tui._section(self.x, self.y, self.w, title)
+        self.y += 1
+
+    def blank(self) -> None:
+        """段间空一行——但只在没到框底时才让位，避免把最后一行挤出去。"""
+        if self.y < self.max_y:
+            self.y += 1
+
+    def skip(self, n: int = 1) -> None:
+        """无条件跳过 n 行（用于头像这类占位的固定高度）。"""
+        self.y += n
+
+
 class TUI:
     def __init__(self) -> None:
         self.term = Term()
@@ -174,6 +274,7 @@ class TUI:
         self.mod_sel = 0
         self.mod_offset = 0
         self.refresh()
+        self._warm_manifest()
         if os.environ.get("WMCL_FIRST_RUN"):
             self.toast(i18n.tf("已创建全局设置 {path}（按 e 直接改）", path=Paths.settings))
 
@@ -629,57 +730,51 @@ class TUI:
 
     # ---- 左栏：头像在上，账号信息在下，再往下是全局设置
     def _draw_left(self, pos: dict) -> None:
-        scr = self.scr
         x, w = pos["x_l"] + 2, pos["w_l"] - 4
         if w <= 0:
             return
-        y = pos["body_y"]
-        max_y = pos["body_y"] + pos["body_h"] - 1
-        store = auth.load_store()
+        rows = _Rows(self, x, pos["body_y"], w, pos["body_y"] + pos["body_h"] - 1)
+        self._left_account(rows)
+        self._left_settings(rows)
+        self._left_last_run(rows)
+
+    def _left_account(self, rows: _Rows) -> None:
+        """头像 8 列 × 4 行占满最上面四行，账号信息一律排在它下面。"""
         acc = auth.active_account()
+        self._draw_avatar(rows.x, rows.y, self._ensure_avatar(), min(8, rows.w))
+        rows.skip(4)
+        rows.line(acc["name"] if acc else i18n.t("未登录"),
+                  LABEL if acc else WARN, indent="")
+        label, style = self._account_badge(acc, rows.w)
+        rows.line(label, style, indent="")
+        rows.line(i18n.tf("{n} 号 · a", n=len(auth.load_store()["accounts"])),
+                  MUTED, indent="")
+        rows.skip(1)
 
-        # 头像 8 列 × 4 行占满上面四行，账号信息一律排在它下面
-        self._draw_avatar(x, y, self._ensure_avatar(), min(8, w))
-        y += 4
-        if y > max_y:
-            return
-        scr.put(x, y, clip(acc["name"] if acc else i18n.t("未登录"), w),
-                LABEL if acc else WARN)
-        y += 1
-        if y <= max_y:
-            if acc:
-                rem = auth.token_remaining(acc)
-                if rem <= 0:
-                    label, style = i18n.t("需续期"), WARN
-                elif w < 12:
-                    label, style = i18n.t("正版"), OK
-                else:
-                    label, style = i18n.tf("正版 ✓ {h}h{m}m", h=rem // 3600,
-                                          m=(rem % 3600) // 60), OK
-            else:
-                label, style = i18n.t("L 登录"), MUTED
-            scr.put(x, y, clip(label, w), style)
-            y += 1
-        if y <= max_y:
-            scr.put(x, y, clip(i18n.tf("{n} 号 · a", n=len(store["accounts"])), w), MUTED)
-            y += 2
-        if y > max_y:
-            return
+    def _account_badge(self, acc: dict | None, w: int) -> tuple[str, int]:
+        """名字下面那行：正版剩余时间 / 需要续期 / 未登录提示。"""
+        if not acc:
+            return i18n.t("L 登录"), MUTED
+        rem = auth.token_remaining(acc)
+        if rem <= 0:
+            return i18n.t("需续期"), WARN
+        if w < 12:                       # 窄栏塞不下时长，只写「正版」
+            return i18n.t("正版"), OK
+        return i18n.tf("正版 ✓ {h}h{m}m",
+                       h=rem // 3600, m=(rem % 3600) // 60), OK
 
-        kw = max(5, max(dwidth(i18n.t(k)) for k in ("源", "主题", "Java", "内存", "JVM",
-                                                    "env", "窗口")) + 1)
-        self._section(x, y, w, i18n.t("全局设置"))
-        y += 1
-        if y > max_y:
-            return
+    def _left_settings(self, rows: _Rows) -> None:
+        """全局设置八行：源 / 主题 / 布局 / Java / 内存 / JVM / env / 窗口。"""
+        rows.section(i18n.t("全局设置"))
+        kw = max(5, max(dwidth(i18n.t(k)) for k in
+                        ("源", "主题", "Java", "内存", "JVM", "env", "窗口")) + 1)
+
         src = self.settings.get("source", "mirror")
         src_label = i18n.t("镜像 BMCLAPI") if src == "mirror" else i18n.t("官方")
-        if dwidth(src_label) > w - kw:           # 56 列时放不下全称，只留「镜像」
+        if dwidth(src_label) > rows.w - kw:      # 56 列时放不下全称，只留「镜像」
             src_label = i18n.t("镜像") if src == "mirror" else i18n.t("官方")
-        self._kv(x, y, w, i18n.t("源"), src_label, key_w=kw)
-        y += 1
-        if y > max_y:
-            return
+        rows.kv(i18n.t("源"), src_label, key_w=kw)
+
         info = self._theme or {}
         if info.get("kind") == "noctalia":
             tval = "Noctalia"
@@ -687,55 +782,36 @@ class TUI:
             tval = info.get("name") or "palette.json"
         else:
             tval = i18n.t("内置")
-        self._kv(x, y, w, i18n.t("主题"), ("! " if info.get("error") else "") + tval,
-                 WARN if info.get("error") else MUTED, key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        col = config.columns(self.settings)
-        self._kv(x, y, w, i18n.t("布局"),
-                 ":".join(f"{v:g}" for v in col), MUTED, key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        self._kv(x, y, w, "Java", str(self.settings.get("java_path") or i18n.t("自动")),
-                 key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        self._kv(x, y, w, i18n.t("内存"),
-                 f"{self.settings.get('memory_min', 1024) / 1024:.1f}–"
-                 f"{self.settings.get('memory_max', 3072) / 1024:.1f}G", key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        jvm = self.settings.get("jvm_args") or []
-        self._kv(x, y, w, "JVM", i18n.tf("{n} 项", n=len(jvm)) if jvm else i18n.t("空"),
-                 key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        env = self.settings.get("env") or {}
-        self._kv(x, y, w, "env", i18n.tf("{n} 项", n=len(env)) if env else i18n.t("空"),
-                 key_w=kw)
-        y += 1
-        if y > max_y:
-            return
-        self._kv(x, y, w, i18n.t("窗口"),
-                 f"{self.settings.get('width') or 848}×{self.settings.get('height') or 480}",
-                 MUTED, key_w=kw)
-        y += 2
+        rows.kv(i18n.t("主题"), ("! " if info.get("error") else "") + tval,
+                WARN if info.get("error") else MUTED, key_w=kw)
 
-        if y < max_y:
-            self._section(x, y, w, i18n.t("最近启动"))
-            y += 1
-            hit = self._last_log()
-            if hit:
-                scr.put(x, y, clip(hit[0], w), 0)
-                if y + 1 <= max_y:
-                    scr.put(x, y + 1, clip(_rel_time(hit[1]), w), MUTED)
-            else:
-                scr.put(x, y, clip(i18n.t("还没有启动记录"), w), MUTED)
+        col = config.columns(self.settings)
+        rows.kv(i18n.t("布局"), ":".join(f"{v:g}" for v in col), MUTED, key_w=kw)
+        rows.kv("Java", str(self.settings.get("java_path") or i18n.t("自动")), key_w=kw)
+        rows.kv(i18n.t("内存"),
+                f"{self.settings.get('memory_min', 1024) / 1024:.1f}–"
+                f"{self.settings.get('memory_max', 3072) / 1024:.1f}G", key_w=kw)
+
+        jvm = self.settings.get("jvm_args") or []
+        rows.kv("JVM", i18n.tf("{n} 项", n=len(jvm)) if jvm else i18n.t("空"), key_w=kw)
+        env = self.settings.get("env") or {}
+        rows.kv("env", i18n.tf("{n} 项", n=len(env)) if env else i18n.t("空"), key_w=kw)
+        rows.kv(i18n.t("窗口"),
+                f"{self.settings.get('width') or 848}×{self.settings.get('height') or 480}",
+                MUTED, key_w=kw)
+        rows.skip(1)
+
+    def _left_last_run(self, rows: _Rows) -> None:
+        """最近一次启动：实例名 + 相对时间，没有就直说。"""
+        if rows.y >= rows.max_y:          # 到底了就别硬塞小节标题
+            return
+        rows.section(i18n.t("最近启动"))
+        hit = self._last_log()
+        if not hit:
+            rows.line(i18n.t("还没有启动记录"), MUTED, indent="")
+            return
+        rows.line(hit[0], 0, indent="")
+        rows.line(_rel_time(hit[1]), MUTED, indent="")
 
     def _last_log(self) -> tuple[str, float] | None:
         best: tuple[str, float] | None = None
@@ -807,147 +883,150 @@ class TUI:
             scr.put(x, y, clip(i18n.tf("读配置出错：{err}", err=f"{type(exc).__name__}: {exc}"), w), ERR)
 
     def _right_body(self, x: int, y: int, w: int, max_y: int, row: dict) -> None:
-        scr = self.scr
+        """右栏正文：基本信息 → JVM → env → 内容 → 目录 → 日志尾巴。
+
+        每段只负责「写什么」，写到框底由 _Rows 自动停笔。
+        """
+        info = self._describe(row)
+        rows = _Rows(self, x, y, w, max_y)
+        self._right_head(rows, info)
+        self._right_jvm(rows, info)
+        self._right_env(rows, info)
+        self._right_content(rows, info)
+        self._right_dir(rows, info)
+        self._right_log(rows, info)
+
+    def _describe(self, row: dict) -> _InstanceView:
+        """把右栏要用的字段一次算好：读实例配置、查版本文件、算 Java 与内存。"""
         inst_dir, ver = row["dir"], row["version"]
+        vpath = Paths.versions / ver / f"{ver}.json"
+        game = Paths.instances / inst_dir
         inst = instance_cfg.load(inst_dir)
         cfg = instance_cfg.merged(self.settings, inst_dir)
-        gdir = Paths.instances / inst_dir
-        # 这里先定好：高度不够时「内容」整段会被跳过，日志尾巴仍要用它
-        log = gdir / "logs" / "latest.log"
+        has_version = vpath.exists()
 
         parent = None
-        vpath = Paths.versions / ver / f"{ver}.json"
-        if vpath.exists():
+        if has_version:
             try:
                 parent = json.loads(vpath.read_text("utf-8")).get("inheritsFrom")
             except (OSError, ValueError):
-                parent = None
-        jar_ok = self._jar_exists(ver)
+                parent = None                 # JSON 读坏了就当原版，别抛到界面上
 
         lo, hi = cfg.get("memory_min"), cfg.get("memory_max")
         mem = f"{lo / 1024:.1f}–{hi / 1024:.1f}G" if lo and hi else i18n.t("未设置")
         jvm = [str(a) for a in (cfg.get("jvm_args") or [])]
-        env = cfg.get("env") or {}
-        win = f"{cfg.get('width') or 848}×{cfg.get('height') or 480}"
+        java, java_style = self._java_hint(
+            cfg, self._need_java(ver) if has_version else 0)
 
-        if vpath.exists():
-            base = i18n.tf("基于 {ver}", ver=parent) if parent else i18n.t("原版")
-            typ = base + f"  jar{'✓' if jar_ok else '✗'}"
-            typ_style = OK if jar_ok else WARN
-        else:                                     # 版本目录没了：改名改坏过就是这副样子
+        return _InstanceView(
+            name=str(inst.get("name") or inst_dir),
+            ver=ver,
+            vpath=vpath,
+            game=game,
+            log=game / "logs" / "latest.log",
+            parent=parent,
+            jar_ok=self._jar_exists(ver),
+            has_version=has_version,
+            mem=mem,
+            argv=[f"-Xms{lo or 1024}m", f"-Xmx{hi or 3072}m"] + jvm,
+            env=cfg.get("env") or {},
+            window=f"{cfg.get('width') or 848}×{cfg.get('height') or 480}",
+            java=java,
+            java_style=java_style,
+        )
+
+    def _right_head(self, rows: _Rows, info: _InstanceView) -> None:
+        """版本 / 名称 / 类型 / 内存 / 窗口 / Java，版本缺失时补一段修复提示。"""
+        if info.has_version:
+            base = i18n.tf("基于 {ver}", ver=info.parent) if info.parent else i18n.t("原版")
+            typ = base + f"  jar{'✓' if info.jar_ok else '✗'}"
+            typ_style = OK if info.jar_ok else WARN
+        else:                                 # 版本目录没了：多半是改名改坏了
             typ, typ_style = i18n.t("版本缺失，启动会失败"), ERR
 
         head = [
-            (i18n.t("版本"), ver, 0 if vpath.exists() else ERR),
-            (i18n.t("名称"), str(inst.get("name") or inst_dir), 0),
+            (i18n.t("版本"), info.ver, 0 if info.has_version else ERR),
+            (i18n.t("名称"), info.name, 0),
             (i18n.t("类型"), typ, typ_style),
         ]
-        kw = max(5, max(dwidth(k) for k, _, _ in head) + 1)   # 英文键更长，列宽跟着变
-        mem_line = f"{mem}  {i18n.t('窗口')} {win}"
-        if dwidth(mem_line) > w - kw:              # 窄栏放不下就拆成两行
-            head += [(i18n.t("内存"), mem, 0), (i18n.t("窗口"), win, 0)]
+        # 英文键比中文长，键列宽度按实际文案算，不写死
+        kw = max(5, max(dwidth(k) for k, _, _ in head) + 1)
+        win_label = i18n.t("窗口")
+        mem_line = f"{info.mem}  {win_label} {info.window}"
+        if dwidth(mem_line) > rows.w - kw:    # 窄栏放不下就拆成两行
+            head += [(i18n.t("内存"), info.mem, 0), (win_label, info.window, 0)]
         else:
             head += [(i18n.t("内存"), mem_line, 0)]
-        jhint, jstyle = self._java_hint(cfg, self._need_java(ver) if vpath.exists() else 0)
-        head += [("Java", jhint, jstyle)]
+        head += [("Java", info.java, info.java_style)]
         for key, val, style in head:
-            if y > max_y:
-                return
-            scr.put(x, y, fit(key, kw), MUTED)
-            scr.put(x + kw, y, clip(val, max(0, w - kw)), style)
-            y += 1
+            rows.kv(key, val, style, key_w=kw)
 
-        if not vpath.exists():                    # 版本断了就直说怎么修，别让人对着“原版”猜
-            for line in _wrap(i18n.t("版本目录找不到，启动会失败。按 E 改 instance.json 的 "
-                                     "version，wmcl list 看已装的版本。"), max(1, w - 2)):
-                if y > max_y:
-                    return
-                scr.put(x, y, clip(" " + line, w), MUTED)
-                y += 1
+        if info.has_version:
+            return
+        hint = i18n.t("版本目录找不到，启动会失败。按 E 改 instance.json 的 "
+                      "version，wmcl list 看已装的版本。")
+        for line in _wrap(hint, max(1, rows.w - 2)):
+            rows.line(line, MUTED)
 
-        # --- JVM 参数预览：真会拼进 java 命令行的那串
-        if y <= max_y:
-            self._section(x, y, w, i18n.t("JVM 参数"))
-            y += 1
-        argv = [f"-Xms{lo or 1024}m", f"-Xmx{hi or 3072}m"] + jvm
-        parts = _pack(argv, max(1, w - 1))
-        for i, part in enumerate(parts):
-            if y > max_y:
-                return
-            if i >= 6:
-                scr.put(x, y, clip(i18n.tf(" …还有 {n} 行", n=len(parts) - 6), w), MUTED)
-                y += 1
-                break
-            scr.put(x, y, clip(" " + part, w), 0)
-            y += 1
-        if not jvm and y <= max_y:
-            scr.put(x, y, clip(i18n.t(" （没有额外参数）"), w), MUTED)
-            y += 1
+    def _right_jvm(self, rows: _Rows, info: _InstanceView) -> None:
+        """真会拼进 java 命令行的那一串；超过 6 行折叠成一句。"""
+        rows.section(i18n.t("JVM 参数"))
+        parts = _pack(info.argv, max(1, rows.w - 1))
+        for part in parts[:6]:
+            rows.line(part, 0)
+        if len(parts) > 6:
+            rows.line(i18n.tf("…还有 {n} 行", n=len(parts) - 6), MUTED)
+        if not info.argv[2:]:                 # argv 前两项是 -Xms/-Xmx，之后才是用户参数
+            rows.line(i18n.t("（没有额外参数）"), MUTED)
 
-        # --- env
-        if y < max_y:
-            y += 1
-        if y <= max_y:
-            self._section(x, y, w, "env")
-            y += 1
-            items = [f"{k}={v}" for k, v in env.items()] or [i18n.t("（空，跟全局）")]
-            for part in _pack(items, max(1, w - 1))[:3]:
-                if y > max_y:
-                    return
-                scr.put(x, y, clip(" " + part, w), 0 if env else MUTED)
-                y += 1
+    def _right_env(self, rows: _Rows, info: _InstanceView) -> None:
+        """环境变量最多三行，一条都没有就说明跟全局走。"""
+        rows.blank()
+        rows.section("env")
+        items = [f"{k}={v}" for k, v in info.env.items()] or [i18n.t("（空，跟全局）")]
+        for part in _pack(items, max(1, rows.w - 1))[:3]:
+            rows.line(part, 0 if info.env else MUTED)
 
-        # --- 内容 / 日志
-        if y < max_y:
-            y += 1
-        if y <= max_y:
-            self._section(x, y, w, i18n.t("内容"))
-            y += 1
-            counts = []
-            for key, sub in (("存档{n}", "saves"), ("模组{n}", "mods"), ("包{n}", "resourcepacks")):
+    def _right_content(self, rows: _Rows, info: _InstanceView) -> None:
+        """存档 / 模组 / 资源包数量，再看一眼日志多久没动过。"""
+        rows.blank()
+        rows.section(i18n.t("内容"))
+        rows.line(self._count_line(info.game), 0)
+        when = (_rel_time(time.time() - info.log.stat().st_mtime)
+                if info.log.exists() else i18n.t("无"))
+        rows.line(i18n.tf("日志 {when}", when=when), MUTED)
+
+    def _count_line(self, game: Path) -> str:
+        """「存档3 模组12 包2」；目录不存在或读不动就记 0。"""
+        parts = []
+        for key, sub in (("存档{n}", "saves"), ("模组{n}", "mods"),
+                         ("包{n}", "resourcepacks")):
+            try:
+                n = sum(1 for p in (game / sub).iterdir() if not p.name.startswith("."))
+            except OSError:
                 n = 0
-                try:
-                    n = sum(1 for p in (gdir / sub).iterdir() if not p.name.startswith("."))
-                except OSError:
-                    n = 0
-                counts.append(i18n.tf(key, n=n))
-            if y <= max_y:
-                scr.put(x, y, clip(" " + " ".join(counts), w), 0)
-                y += 1
-            if y <= max_y:
-                when = (_rel_time(time.time() - log.stat().st_mtime) if log.exists()
-                        else i18n.t("无"))
-                scr.put(x, y, clip(i18n.tf(" 日志 {when}", when=when), w), MUTED)
-                y += 1
+            parts.append(i18n.tf(key, n=n))
+        return " ".join(parts)
 
-        # --- 目录
-        if y < max_y:
-            y += 1
-        if y <= max_y:
-            self._section(x, y, w, i18n.t("目录"))
-            y += 1
-            rel = str(gdir).replace(str(Path.home()), "~")
-            if dwidth(rel) > w - 1:               # 一行放不下就只留末两段
-                rel = f"…/{gdir.parent.name}/{gdir.name}"
-            for part in wrap(rel, max(1, w - 1))[:2]:
-                if y > max_y:
-                    return
-                scr.put(x, y, clip(" " + part, w), MUTED)
-                y += 1
+    def _right_dir(self, rows: _Rows, info: _InstanceView) -> None:
+        """实例目录：把家目录缩成 ~，一行放不下就只留末两段。"""
+        rows.blank()
+        rows.section(i18n.t("目录"))
+        rel = str(info.game).replace(str(Path.home()), "~")
+        if dwidth(rel) > rows.w - 1:
+            rel = f"…/{info.game.parent.name}/{info.game.name}"
+        for part in wrap(rel, max(1, rows.w - 1))[:2]:
+            rows.line(part, MUTED)
 
-        # --- 剩余空间拿最近日志填，别让下半截空着
-        tail = self._log_tail(log, 6)
-        if tail:
-            if y < max_y:
-                y += 1
-            if y <= max_y:
-                self._section(x, y, w, i18n.t("最近日志"))
-                y += 1
-                for line in tail:
-                    if y > max_y:
-                        return
-                    scr.put(x, y, clip(" " + line, w), MUTED)
-                    y += 1
+    def _right_log(self, rows: _Rows, info: _InstanceView) -> None:
+        """剩余空间拿最近日志填，别让下半截空着。"""
+        tail = self._log_tail(info.log, 6)
+        if not tail:
+            return
+        rows.blank()
+        rows.section(i18n.t("最近日志"))
+        for line in tail:
+            rows.line(line, MUTED)
 
     def _log_tail(self, path: Path, n: int = 6) -> list[str]:
         """日志尾巴，按 (mtime, size) 缓存，别每帧读盘。"""
@@ -1062,10 +1141,6 @@ class TUI:
         if pause:
             print("\n" + i18n.tf("退出码 {rc}，按 q 回到界面…", rc=rc))
             self._wait_q()
-            try:
-                input()
-            except EOFError:
-                pass
         self.term.resume()
         self.scr.resize()
         self.scr.invalidate()
@@ -1082,7 +1157,10 @@ class TUI:
                 tty.setcbreak(fd)              # 单字符、不回显
                 while True:
                     ch = os.read(fd, 1)
-                    if not ch or ch in (b"q", b"Q", b"\x03"):
+                    # q 是主路径；顺带接受回车 / ESC / Ctrl-C / Ctrl-D，
+                    # 免得从别的终端过来的人习惯性敲回车反而卡住。
+                    if not ch or ch in (b"q", b"Q", b"\r", b"\n",
+                                        b"\x1b", b"\x03", b"\x04"):
                         break
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -1181,6 +1259,27 @@ class TUI:
         finally:
             term.cursor(False)
 
+    def _warm_manifest(self) -> None:
+        """启动就把版本清单抓起来：等用户按 N 时通常已经就绪。
+
+        磁盘缓存命中时是瞬间返回；过期或缺失才在后台拉，界面不等它。
+        """
+        def work() -> None:
+            try:
+                self.meta.manifest()
+                if self.meta.stale:
+                    self.meta.refresh_manifest()
+            except Exception:
+                pass                      # 没网就留到按 N 时再试一次
+
+        threading.Thread(target=work, name="wmcl-manifest", daemon=True).start()
+
+    def _flash(self, text: str) -> None:
+        """先画一句提示刷出去，再做可能阻塞的事——别让人对着没反应的空屏。"""
+        self.toast(text)
+        self.draw()
+        self.scr.flush()
+
     def _version_choices(self) -> list[tuple[str, str]]:
         """下拉用的版本表：先列已装的（带 ✓），再列远端正式版。"""
         installed: list[str] = []
@@ -1200,92 +1299,117 @@ class TUI:
         return out
 
     def act_new(self) -> None:
-        """N：一个向导走完。游戏版本 → 加载器 → 加载器版本 → 实例名 → 装。"""
+        """N：一个向导走完。游戏版本 → 加载器 → 加载器版本 → 实例名 → 装 → 落位。"""
         cur = self.current() or {}
-        title = i18n.t("请选择游戏版本")
-        choices = self._version_choices()
-        mc = None
-        if choices:
-            start = 0
-            for i, (_, val) in enumerate(choices):
-                if val == cur.get("version"):
-                    start = i
-                    break
-            mc = self.pick(title, choices, i18n.t("输入可过滤，回车选定"), start)
-        if mc is None:
-            if not choices:
-                self.toast(i18n.t("拉不到版本列表（没网？），直接输版本 id 也行"))
-                mc = self.prompt(i18n.t("游戏版本 id"), cur.get("version") or "")
-            if not mc:
-                return self.toast(i18n.t("已取消新建"))
-
-        kinds = [("原版（不装加载器）", "vanilla"), ("Fabric", "fabric"), ("NeoForge", "neoforge")]
-        kind = self.pick(i18n.t("加载器"), [(i18n.t(a), b) for a, b in kinds],
-                         i18n.t("想装模组就选 Fabric 或 NeoForge"))
-        if kind is None:
+        mc = self._pick_mc(cur)
+        if not mc:
+            return self.toast(i18n.t("已取消新建"))
+        kind = self._pick_loader()
+        if not kind:
             return self.toast(i18n.t("已取消新建"))
 
         loader = None
-        if kind in ("fabric", "neoforge"):
-            name = "Fabric" if kind == "fabric" else "NeoForge"
-            items: list[tuple[str, str]] = []
-            try:
-                if kind == "fabric":
-                    for d in self.meta.fabric_loaders(mc):
-                        lv = (d.get("loader") or {}).get("version")
-                        if lv:
-                            mark = "  stable" if (d.get("loader") or {}).get("stable") else ""
-                            items.append((lv + mark, lv))
-                else:
-                    for d in reversed(self.meta.neoforge_versions(mc)):
-                        lv = d.get("version")
-                        if lv:
-                            items.append((lv, lv))
-            except Exception:
-                items = []                            # 拉不到就让用户手输
-            if items:
-                loader = self.pick(i18n.tf("选 {loader} 版本", loader=name), items,
-                                   i18n.tf("回车={latest}", latest=items[0][1]))
-            else:
-                loader = self.prompt(i18n.tf("选 {loader} 版本", loader=name), "latest")
+        if kind != "vanilla":
+            loader = self._pick_loader_version(kind, mc)
             if loader is None:
                 return self.toast(i18n.t("已取消新建"))
-            loader = loader.strip() or "latest"        # 直接回车 = 最新
 
-        if kind == "vanilla":
-            default_name = mc
-        elif kind == "fabric":
-            default_name = f"fabric-{mc}"
-        elif loader and loader != "latest":
-            default_name = f"neoforge-{loader}"
-        else:
-            default_name = f"neoforge-{mc}"
-        inst_name = self.prompt(i18n.tf("实例名（回车用 {name}）", name=default_name), default_name)
+        default = self._default_name(mc, kind, loader)
+        inst_name = self.prompt(i18n.tf("实例名（回车用 {name}）", name=default), default)
         if inst_name is None:
             return self.toast(i18n.t("已取消新建"))
-        inst_name = inst_name.strip() or default_name
+        inst_name = inst_name.strip() or default
 
-        before = ({p.name for p in Paths.versions.iterdir()} if Paths.versions.exists() else set())
-        if kind == "vanilla":
-            argv, what = ["install", mc], mc
-        elif kind == "fabric":
-            argv = ["fabric", mc] + ([] if loader == "latest" else [loader])
-            what = f"Fabric {loader or 'latest'} · {mc}"
-        else:
-            argv = ["neoforge", mc] + ([] if loader == "latest" else [loader])
-            what = f"NeoForge {loader or 'latest'} · {mc}"
-
+        argv, what = self._install_cmd(mc, kind, loader)
+        before = self._version_names()
         rc = self.external(argv, i18n.tf("正在安装 {what}…", what=what))
         self.refresh()
         if rc != 0:
             return self.toast(i18n.tf("安装失败（退出码 {rc}）", rc=rc))
+        self._after_install(before, inst_name)
 
-        after = ({p.name for p in Paths.versions.iterdir()} if Paths.versions.exists() else set())
-        # 只看这次新出现、并且真的建了 instances/<x>/instance.json 的版本：
-        # 装加载器时原版只是底座，不该被当成"这次新建的实例"
-        fresh = [v for v in sorted(after - before) if instance_cfg.path(v).exists()]
-        auto = fresh[-1] if fresh else None            # 安装脚本自动建的实例目录
-        if auto and inst_name != auto and instance_cfg.path(auto).exists():
+    def _pick_mc(self, cur: dict) -> str | None:
+        """第一步：选游戏版本。拿不到列表就让手输；取消返回 None。"""
+        if not self.meta.has_manifest:        # 冷启动首次：先给句话再等网络
+            self._flash(i18n.t("正在拉取版本列表…"))
+        choices = self._version_choices()
+        if not choices:
+            self.toast(i18n.t("拉不到版本列表（没网？），直接输版本 id 也行"))
+            return self.prompt(i18n.t("游戏版本 id"), cur.get("version") or "") or None
+        start = next((i for i, (_, val) in enumerate(choices)
+                      if val == cur.get("version")), 0)
+        return self.pick(i18n.t("请选择游戏版本"), choices,
+                         i18n.t("输入可过滤，回车选定"), start) or None
+
+    def _pick_loader(self) -> str | None:
+        """第二步：要不要装加载器。"""
+        return self.pick(i18n.t("加载器"),
+                         [(i18n.t(label), kind) for label, kind in _LOADERS],
+                         i18n.t("想装模组就选 Fabric 或 NeoForge"))
+
+    def _pick_loader_version(self, kind: str, mc: str) -> str | None:
+        """第三步：加载器版本。列表拉不到就让手输，空回车按 latest。"""
+        name = "Fabric" if kind == "fabric" else "NeoForge"
+        items: list[tuple[str, str]] = []
+        try:
+            if kind == "fabric":
+                for d in self.meta.fabric_loaders(mc):
+                    lv = (d.get("loader") or {}).get("version")
+                    if lv:
+                        mark = "  stable" if (d.get("loader") or {}).get("stable") else ""
+                        items.append((lv + mark, lv))
+            else:
+                for d in reversed(self.meta.neoforge_versions(mc)):
+                    lv = d.get("version")
+                    if lv:
+                        items.append((lv, lv))
+        except Exception:
+            items = []                        # 网络出问题就退回手输，别中断向导
+
+        title = i18n.tf("选 {loader} 版本", loader=name)
+        if items:
+            v = self.pick(title, items, i18n.tf("回车={latest}", latest=items[0][1]))
+        else:
+            v = self.prompt(title, "latest")
+        if v is None:
+            return None
+        return v.strip() or "latest"          # 直接回车 = 最新
+
+    def _default_name(self, mc: str, kind: str, loader: str | None) -> str:
+        """实例名默认值：原版用版本号，加载器带前缀。"""
+        if kind == "vanilla":
+            return mc
+        if kind == "fabric":
+            return f"fabric-{mc}"
+        if loader and loader != "latest":
+            return f"neoforge-{loader}"
+        return f"neoforge-{mc}"
+
+    def _install_cmd(self, mc: str, kind: str, loader: str | None) -> tuple[list[str], str]:
+        """把向导里的选择翻译成 CLI 参数，顺便生成给人看的那句说明。"""
+        if kind == "vanilla":
+            return ["install", mc], mc
+        if kind == "fabric":
+            extra = [] if loader == "latest" else [loader or "latest"]
+            return ["fabric", mc, *extra], f"Fabric {loader or 'latest'} · {mc}"
+        extra = [] if loader == "latest" else [loader or "latest"]
+        return ["neoforge", mc, *extra], f"NeoForge {loader or 'latest'} · {mc}"
+
+    def _version_names(self) -> set[str]:
+        """已装版本目录名；versions 目录还不存在就是空集。"""
+        try:
+            return {p.name for p in Paths.versions.iterdir()}
+        except OSError:
+            return set()
+
+    def _after_install(self, before: set[str], inst_name: str) -> None:
+        """装完落位：安装脚本会自建实例目录，用户改过名就再 rename 一次。"""
+        # 只认这次新出现、而且真建了 instances/<x>/instance.json 的版本：
+        # 装加载器时原版只是底座，不该被当成「这次新建的实例」
+        fresh = [v for v in sorted(self._version_names() - before)
+                 if instance_cfg.path(v).exists()]
+        auto = fresh[-1] if fresh else None       # 安装脚本自动建的实例目录
+        if auto and inst_name != auto:
             try:
                 p = instance_cfg.rename(auto, inst_name)
                 self.refresh()
@@ -1433,6 +1557,7 @@ class TUI:
         self.show_text(i18n.tf("崩溃摘要：{name}", name=path.parent.parent.name), buf.getvalue())
 
     # ------------------------------------------------------------ 主循环
+    # ------------------------------------------------------------ 主循环
     def run(self) -> int:
         self.term.enter()
         try:
@@ -1442,80 +1567,85 @@ class TUI:
                 self.draw()
                 self.scr.flush()
                 key = self.term.key(0.5)
-                if key is None:
-                    continue
-                if key == CTRL_C:
+                if key is not None and not self._on_key(key):
                     return 0
-                if self.view() == "mods":
-                    if key in ("h", ESC):
-                        if not self.back():
-                            return 0
-                        continue
-                    total = len(self.mods)
-                    if key in (DOWN, "j"):
-                        self.mod_sel = min(self.mod_sel + 1, max(0, total - 1))
-                    elif key in (UP, "k"):
-                        self.mod_sel = max(0, self.mod_sel - 1)
-                    elif key == HOME:
-                        self.mod_sel = 0
-                    elif key == END:
-                        self.mod_sel = max(0, total - 1)
-                    elif key in (" ", "D"):
-                        self.act_mod_toggle()
-                    elif key in ("l", ENTER):
-                        self.open_dir(self.mods_dir)
-                    elif key == "q":
-                        return 0
-                    continue
-                if key in ("q", ESC):
-                    return 0
-                if key in (DOWN, "j"):
-                    self.sel = min(self.sel + 1, max(0, len(self.instances) - 1))
-                elif key in (UP, "k"):
-                    self.sel = max(0, self.sel - 1)
-                elif key == HOME:
-                    self.sel = 0
-                elif key == END:
-                    self.sel = max(0, len(self.instances) - 1)
-                elif key == PGUP:
-                    self.sel = max(0, self.sel - max(1, self.layout()["body_h"] - 1))
-                elif key == PGDN:
-                    self.sel = min(max(0, len(self.instances) - 1),
-                                   self.sel + max(1, self.layout()["body_h"] - 1))
-                elif key == ENTER:
-                    self.act_launch()
-                elif key == "l":
-                    self.open_dir(self.instance_dir())
-                elif key == "h":
-                    self.toast(i18n.t("已经在主界面"))
-                elif key == "m":
-                    self.enter_mods()
-                elif key in ("N", "n"):
-                    self.act_new()
-                elif key == "C":
-                    self.act_clone()
-                elif key == "D":
-                    self.act_delete()
-                elif key == "r":
-                    self.act_rename()
-                elif key == "e":
-                    self.act_settings()
-                elif key == "E":
-                    self.act_edit()
-                elif key == "a":
-                    self.act_accounts()
-                elif key == "L":
-                    self.external(["login"], i18n.t("登录微软账号"))
-                    self.refresh()
-                elif key == "d":
-                    self.act_doctor()
-                elif key == "c":
-                    self.act_crash()
-                elif key == CTRL_R:
-                    self.refresh()
-                    self.toast(i18n.t("已刷新"))
         finally:
             self.term.leave()
+
+    def _on_key(self, key: str) -> bool:
+        """处理一个按键，返回 False 表示退出程序。"""
+        if key == CTRL_C:
+            return False
+        if self.view() == "mods":
+            return self._on_key_mods(key)
+        return self._on_key_main(key)
+
+    def _on_key_mods(self, key: str) -> bool:
+        """模组列表：j/k 选，空格或 D 切换启用，h 回上一级。"""
+        if key in ("h", ESC):
+            return self.back()               # 栈底再按 h 就退出
+        total = len(self.mods)
+        if key in (DOWN, "j"):
+            self.mod_sel = min(self.mod_sel + 1, max(0, total - 1))
+        elif key in (UP, "k"):
+            self.mod_sel = max(0, self.mod_sel - 1)
+        elif key == HOME:
+            self.mod_sel = 0
+        elif key == END:
+            self.mod_sel = max(0, total - 1)
+        elif key in (" ", "D"):
+            self.act_mod_toggle()
+        elif key in ("l", ENTER):
+            self.open_dir(self.mods_dir)
+        elif key == "q":
+            return False
+        return True
+
+    def _on_key_main(self, key: str) -> bool:
+        """主界面：导航键自己管，其余一律查 _MAIN_KEYS 表。"""
+        if key in ("q", ESC):
+            return False
+        if key in (DOWN, "j", UP, "k", HOME, END, PGUP, PGDN):
+            self._move_sel(key)
+            return True
+        action = _MAIN_KEYS.get(key)
+        if action:
+            getattr(self, action)()
+        return True
+
+    def _move_sel(self, key: str) -> None:
+        """上下移动选中实例；PgUp/PgDn 翻一屏。"""
+        last = max(0, len(self.instances) - 1)
+        page = max(1, self.layout()["body_h"] - 1)
+        if key in (DOWN, "j"):
+            self.sel = min(self.sel + 1, last)
+        elif key in (UP, "k"):
+            self.sel = max(0, self.sel - 1)
+        elif key == HOME:
+            self.sel = 0
+        elif key == END:
+            self.sel = last
+        elif key == PGUP:
+            self.sel = max(0, self.sel - page)
+        elif key == PGDN:
+            self.sel = min(last, self.sel + page)
+
+    # 键位表里这几项不直接对应 act_*，包一层让表保持纯数据
+    def _login(self) -> None:
+        """L：挂起界面跑登录，回来刷新账号信息。"""
+        self.external(["login"], i18n.t("登录微软账号"))
+        self.refresh()
+
+    def _open_instance_dir(self) -> None:
+        self.open_dir(self.instance_dir())
+
+    def _already_home(self) -> None:
+        self.toast(i18n.t("已经在主界面"))
+
+    def _reload(self) -> None:
+        """Ctrl-R：重扫实例，磁盘上手工改过也能看到。"""
+        self.refresh()
+        self.toast(i18n.t("已刷新"))
 
 
 def main() -> int:
