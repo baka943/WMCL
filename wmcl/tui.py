@@ -665,6 +665,27 @@ class TUI:
             tail = f" {extra} "
             scr.put(x + max(1, w - 3 - dwidth(tail)), y, tail, MUTED)
 
+    def _modal_frame(self, x: int, y: int, w: int, h: int,
+                     title: str, note: str, brd: int) -> None:
+        """浮层边框：圆角 + 标题嵌在顶边，右边可带一句灰色说明。"""
+        if w < 4 or h < 3:
+            return
+        scr = self.scr
+        scr.put(x, y, "╭" + "─" * (w - 2) + "╮", brd)
+        for i in range(1, h - 1):
+            scr.put(x, y + i, "│", brd)
+            scr.put(x + w - 1, y + i, "│", brd)
+        scr.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", brd)
+        scr.put(x + 2, y, f" {title} ", TITLE)
+        if note:
+            tail = f" {note} "
+            room = w - 4 - dwidth(title) - 2
+            if dwidth(tail) <= room:
+                scr.put(x + w - 1 - dwidth(tail) - 1, y, tail, MUTED)
+        scr.put(x, y + 2, "├", brd)                      # 输入行与列表之间的分隔
+        scr.put(x + 1, y + 2, "╌" * (w - 2), MUTED)
+        scr.put(x + w - 1, y + 2, "┤", brd)
+
     def _section(self, x: int, y: int, width: int, title: str) -> None:
         """框内小标题：标题 + 一条淡淡的延伸线。"""
         if width <= 0:
@@ -679,6 +700,14 @@ class TUI:
             vstyle: int = 0, key_w: int = 5) -> None:
         self.scr.put(x, y, fit(key, key_w), MUTED)
         self.scr.put(x + key_w, y, clip(val, max(0, width - key_w)), vstyle)
+
+    def _draw_clock(self) -> None:
+        """顶栏右侧的版本号 + 时钟。弹窗盖着主界面时也要能单独刷这一格。"""
+        scr = self.scr
+        if scr.w < MIN_W:
+            return
+        tail = f"wmcl {__version__}   {time.strftime('%H:%M:%S')} "
+        scr.put(max(0, scr.w - 1 - dwidth(tail) - 1), 0, tail, MUTED)
 
     def _draw_avatar(self, x: int, y: int, cells: list, width: int = 8) -> None:
         for r, row in enumerate(cells[:4]):
@@ -705,8 +734,7 @@ class TUI:
         pos = self.layout()
 
         scr.put(1, 0, " WMCL ", TITLE)
-        tail = f"wmcl {__version__}   {time.strftime('%H:%M:%S')} "
-        scr.put(max(0, w - dwidth(tail) - 1), 0, tail, MUTED)
+        self._draw_clock()
 
         if pos["left"]:
             self._box(pos["x_l"], pos["y"], pos["w_l"], pos["hb"], i18n.t("用户"))
@@ -1089,6 +1117,8 @@ class TUI:
                     text, fresh = (key, False) if fresh else (text + key, False)
         finally:
             term.cursor(False)
+            self.draw()                  # 关掉浮窗：把主界面刷回去，别留残影
+            scr.flush()
 
     def confirm(self, label: str) -> bool:
         """底栏反色单键确认，y/Y 为真，其余（含 ESC）为假。"""
@@ -1203,38 +1233,70 @@ class TUI:
         sel = max(0, min(start, len(items) - 1)) if items else 0
         top, filt = 0, ""
         term.cursor(True)
+        size = (0, 0)                    # 已经铺好主界面的尺寸；0,0 表示还没铺
         try:
             while True:
                 scr.resize()
-                scr.clear()
                 h, w = scr.h, max(1, scr.w - 1)
-                self._box(0, 1, w, max(3, h - 2), title, note)
-                rows = max(1, h - 5)
                 view = [(labels[i], values[i]) for i in range(len(items))
                         if not filt or filt.lower() in labels[i].lower()]
                 sel = max(0, min(sel, len(view) - 1)) if view else 0
+
+                # 屏幕够大就浮一层居中弹窗，叠在主界面上；太小才退回全屏列表
+                modal = w >= 60 and h >= 16
+                if modal:
+                    if (scr.w, scr.h) != size:   # 背后先铺主界面，之后每帧只重画浮窗
+                        self.draw()
+                        size = (scr.w, scr.h)
+                    win_w = min(40, w - 4)          # 40 列够放版本 id，再宽就是留白
+                    win_h = min(h - 4, 17)          # 高度固定：跟着条目数变会抖、也会留残影
+                    x0 = (w - win_w) // 2
+                    y0 = max(1, (h - win_h) // 2)
+                    for yy in range(win_h):                  # 抹掉上一帧浮窗，露出主界面
+                        scr.fill(x0, y0 + yy, win_w)
+
+                else:
+                    scr.clear()
+                    x0, y0, win_w, win_h = 0, 1, w, max(3, h - 2)
+                rows = max(1, win_h - 5)
                 if sel < top:
                     top = sel
                 elif sel >= top + rows:
                     top = sel - rows + 1
                 top = max(0, min(top, max(0, len(view) - rows)))
+
+                self._modal_frame(x0, y0, win_w, win_h, title, note, TITLE if modal else MUTED)
+
+                body_x, body_w = x0 + 2, max(0, win_w - 4)
+                scr.put(body_x, y0 + 1, "▏", TITLE)        # 输入框光标
+                scr.put(body_x + 1, y0 + 1, fit(filt or i18n.t("输入可过滤"), body_w - 1),
+                        LABEL if filt else MUTED)
+
                 for r in range(rows):
                     i = top + r
                     if i >= len(view):
                         break
-                    scr.put(2, 2 + r, fit(("▸ " if i == sel else "  ") + view[i][0],
-                                          max(0, w - 4)), REVERSE if i == sel else 0)
-                if len(view) > rows:                     # 滚动条
+                    scr.put(body_x, y0 + 3 + r,
+                            fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
+                            REVERSE if i == sel else 0)
+                if len(view) > rows:                        # 滚动条
                     bar = int((rows - 1) * top / max(1, len(view) - rows))
-                    scr.put(w - 2, 2 + bar, "▌", MUTED)
+                    scr.put(x0 + win_w - 2, y0 + 3 + bar, "▌", MUTED)
                 if not view:
-                    scr.put(2, 2, clip(" " + i18n.tf("没有匹配的版本，⏎ 就用「{q}」", q=filt),
-                                       max(0, w - 4)), WARN)
-                foot = i18n.tf("筛选 {q}", q=filt) if filt else i18n.t("输入可过滤")
-                scr.put(1, h - 1, fit(" " + foot + "   " + i18n.t("↑↓ 选择  ⏎ 确定  Esc 取消"),
-                                      w - 1), MUTED)
+                    scr.put(body_x, y0 + 3, clip(" " + i18n.tf("没有匹配的版本，⏎ 就用「{q}」", q=filt),
+                                                 body_w), WARN)
+
+                foot = i18n.t("↑↓ 选择  ⏎ 确定  Esc 取消")
+                cnt = f"{sel + 1}/{len(view)}" if view else "0/0"
+                line = f" {foot}   {cnt} "
+                scr.put(x0 + max(1, (win_w - dwidth(line)) // 2), y0 + win_h - 1,
+                        clip(line, max(1, win_w - 2)), MUTED)
                 scr.flush()
-                key = term.key()
+                key = term.key(0.5)
+                if key is None:                 # 没按键：顺手把顶栏时钟走一格
+                    if modal:
+                        self._draw_clock()
+                    continue
                 if key in (ESC, CTRL_C):
                     return None
                 if key in (ENTER, CTRL_D):
@@ -1258,6 +1320,8 @@ class TUI:
                     sel, top = 0, 0
         finally:
             term.cursor(False)
+            self.draw()                  # 关掉浮窗：把主界面刷回去，别留残影
+            scr.flush()
 
     def _warm_manifest(self) -> None:
         """启动就把版本清单抓起来：等用户按 N 时通常已经就绪。
@@ -1338,8 +1402,7 @@ class TUI:
             return self.prompt(i18n.t("游戏版本 id"), cur.get("version") or "") or None
         start = next((i for i, (_, val) in enumerate(choices)
                       if val == cur.get("version")), 0)
-        return self.pick(i18n.t("请选择游戏版本"), choices,
-                         i18n.t("输入可过滤，回车选定"), start) or None
+        return self.pick(i18n.t("请选择游戏版本"), choices, start=start) or None
 
     def _pick_loader(self) -> str | None:
         """第二步：要不要装加载器。"""
