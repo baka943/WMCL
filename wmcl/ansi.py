@@ -209,6 +209,26 @@ def clip(s: str, width: int) -> str:
     return "".join(out)
 
 
+def tail_fit(s: str, width: int) -> str:
+    """显示字符串的尾部：超宽时裁掉开头补一个 …，让插入点始终落在可见区里。
+
+    单行输入框不能用 fit()——它是取头截断，打长名字时光标跑到右边界，
+    屏幕上却还在显示开头几个字，看起来像「光标和文字分家了」。
+    """
+    if width <= 0:
+        return ""
+    if dwidth(s) <= width:
+        return s
+    out, w = [], 0
+    for ch in reversed(s):
+        cw = char_width(ch)
+        if w + cw > width - 1:
+            break
+        out.append(ch)
+        w += cw
+    return "…" + "".join(reversed(out))
+
+
 def fit(s: str, width: int) -> str:
     """按显示宽度截断并补齐空格。"""
     out, w = [], 0
@@ -324,6 +344,11 @@ class Term:
     # ---- 光标
     def cursor(self, on: bool) -> None:
         write("\x1b[?25h" if on else "\x1b[?25l")
+        flush()
+
+    def cursor_shape(self, shape: int) -> None:
+        """DECSCUSR：0=终端默认，1=方块，5=闪烁竖线，6=常亮竖线。不支持的终端会忽略。"""
+        write(f"\x1b[{shape} q")
         flush()
 
     def move(self, y: int, x: int) -> None:

@@ -42,7 +42,7 @@ from pathlib import Path
 from . import __version__, auth, config, crash as crash_mod, i18n, instance as instance_cfg, java as java_mod, skin
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DOWN, END, ENTER, ERR, ESC, HOME, LABEL,
                    LEFT, MUTED, OK, PGDN, PGUP, REVERSE, TITLE, UP, WARN,
-                   Screen, Term, clip, dwidth, fit, rgb, wrap)
+                   Screen, Term, clip, dwidth, fit, rgb, tail_fit, wrap)
 from . import ansi, theme
 from .config import Paths
 from .doctor import run as run_doctor
@@ -1090,12 +1090,12 @@ class TUI:
         text = default
         fresh = bool(default) and select
         term.cursor(True)                 # 输入框要看得见插入点，这里用真光标
+        term.cursor_shape(0)              # 用终端自己的光标形状，别改成细竖线（高分屏上几乎看不见）
         size = (0, 0)
         try:
             while True:
                 scr.resize()
                 h, w = scr.h, max(1, scr.w - 1)
-                win_w = min(max(40, dwidth(label) + 6), w - 4)
                 win_h = 3                          # 单行对话框：顶边 + 输入行 + 底边
                 note = "⏎ 确定  Esc 取消"
                 win_w = min(max(40, dwidth(label) + 6, dwidth(note) + 8), w - 4)
@@ -1111,13 +1111,14 @@ class TUI:
                                   sep=False)
                 body_x, body_w = x0 + 2, max(0, win_w - 4)
                 # 不再画自绘的 ▏：这里开的是真光标，多一根竖线反而像两个插入点
-                shown = fit(text, body_w)
+                shown = tail_fit(text, body_w)   # 长名字从尾部显示，插入点永远在框里
                 scr.put(body_x, y0 + 1, shown, REVERSE if fresh else 0)
                 foot = " ⏎ 确定  Esc 取消 "   # 底边留白处嵌入提示，别再单占一行
                 if dwidth(foot) <= win_w - 4:
                     scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1,
                             foot, MUTED)
                 scr.flush()
+                term.cursor(True)              # 每帧补一次：任何路径关了光标都在这儿拉回来
                 term.move(y0 + 1, min(body_x + dwidth(shown), x0 + win_w - 2))
                 key = term.key(0.5)
                 if key is None:                  # 没按键：顶栏时钟照走
@@ -1136,6 +1137,7 @@ class TUI:
                 elif isinstance(key, str) and len(key) == 1 and key.isprintable():
                     text, fresh = (key, False) if fresh else (text + key, False)
         finally:
+            term.cursor_shape(0)              # 还原终端默认光标
             term.cursor(False)
             self.draw()                       # 关掉浮窗，主界面刷回去
             scr.flush()
@@ -1254,6 +1256,7 @@ class TUI:
         sel = max(0, min(start, len(items) - 1)) if items else 0
         top, filt = 0, ""
         term.cursor(True)                # 过滤输入用真光标，每帧钉到文本末尾
+        term.cursor_shape(0)
         size = (0, 0)                    # 已经铺好主界面的尺寸；0,0 表示还没铺
         try:
             while True:
@@ -1289,7 +1292,8 @@ class TUI:
                 self._modal_frame(x0, y0, win_w, win_h, title, note, TITLE if modal else MUTED)
 
                 body_x, body_w = x0 + 2, max(0, win_w - 4)
-                scr.put(body_x, y0 + 1, fit(filt or i18n.t("输入可过滤"), body_w),
+                shown = tail_fit(filt, body_w)
+                scr.put(body_x, y0 + 1, shown if filt else tail_fit(i18n.t("输入可过滤"), body_w),
                         LABEL if filt else MUTED)   # 空过滤时显示灰色占位，光标仍停在最左
 
                 for r in range(rows):
@@ -1309,7 +1313,8 @@ class TUI:
                 scr.put(x0 + max(1, (win_w - dwidth(line)) // 2), y0 + win_h - 1,
                         clip(line, max(1, win_w - 2)), MUTED)
                 scr.flush()
-                term.move(y0 + 1, min(body_x + dwidth(filt), x0 + win_w - 2))
+                term.cursor(True)              # 每帧补一次：任何路径关了光标都在这儿拉回来
+                term.move(y0 + 1, min(body_x + dwidth(shown), x0 + win_w - 2))
                 key = term.key(0.5)
                 if key is None:                 # 没按键：顺手把顶栏时钟走一格
                     if modal:
@@ -1337,6 +1342,7 @@ class TUI:
                     filt += key                            # 直接打字就是过滤
                     sel, top = 0, 0
         finally:
+            term.cursor_shape(0)
             term.cursor(False)
             self.draw()                  # 关掉浮窗：把主界面刷回去，别留残影
             scr.flush()
