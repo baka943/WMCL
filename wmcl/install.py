@@ -15,36 +15,75 @@ from .net import Downloader, Task, human
 from .rules import libraries_for
 
 
+def _nl() -> None:
+    """进度条是 \\r 原地刷的，收尾要显式补换行，不然统计行会粘上去。"""
+    import sys
+    if sys.stdout.isatty():
+        print(flush=True)
+
+
 # ---------------------------------------------------------------- 库文件
 
-def _lib_task(lib: dict, skip: set[str] | None = None) -> Task | None:
-    """把一条 library 转成下载任务；有 downloads.artifact 用它，没有就用 maven 坐标。"""
-    art = (lib.get("downloads") or {}).get("artifact")
-    if art:
-        if skip and art["path"] in skip:
-            return None
-        return Task(url=art["url"], dest=Paths.libraries / art["path"],
-                    sha1=art.get("sha1"), size=art.get("size"))
+def _os_key() -> str:
+    import sys
+    if sys.platform == "darwin":
+        return "osx"
+    if sys.platform.startswith("win"):
+        return "windows"
+    return "linux"
+
+
+def natives_key(lib: dict) -> str | None:
+    """老版本在 natives 字段里写平台 classifier（如 natives-linux）；没有就返回 None。"""
+    nat = lib.get("natives") or {}
+    if not nat:
+        return None
+    import sys
+    key = nat.get(_os_key()) or nat.get("linux")
+    if not key:
+        return None
+    return key.replace("${arch}", "64" if sys.maxsize > 2 ** 32 else "32")
+
+
+def _lib_tasks(lib: dict, skip: set[str] | None = None) -> list[Task]:
+    """把一条 library 转成下载任务。
+
+    普通库用 downloads.artifact；老版本（lwjgl 2 / jinput）的本地运行库
+    只放在 downloads.classifiers 里，没有 artifact，必须按平台单独下，
+    否则会拼出一个根本不存在的无 classifier 地址（1.12.2 的 jinput-platform 404）。
+    """
+    out: list[Task] = []
+    dl = lib.get("downloads") or {}
+    art = dl.get("artifact")
+    if art and not (skip and art["path"] in skip):
+        out.append(Task(url=art["url"], dest=Paths.libraries / art["path"],
+                        sha1=art.get("sha1"), size=art.get("size")))
+    key = natives_key(lib)
+    cl = (dl.get("classifiers") or {}).get(key) if key else None
+    if cl and not (skip and cl["path"] in skip):
+        out.append(Task(url=cl["url"], dest=Paths.libraries / cl["path"],
+                        sha1=cl.get("sha1"), size=cl.get("size")))
+    if out or art or cl is not None:
+        return out  # 有平台包的库到此为止，别再用 maven 坐标拼一个不存在的通用 jar
+    # 既没 artifact 也没平台包：按 maven 坐标猜一个通用 jar
     name = lib.get("name")
     if not name:
-        return None
+        return []
     try:
         coord = Coord.parse(name)
     except ValueError:
-        return None
+        return []
     if skip and coord.path in skip:
-        return None
-    return Task(url=EP["maven"].format(path=coord.path),
-                dest=Paths.libraries / coord.path)
+        return []
+    return [Task(url=EP["maven"].format(path=coord.path),
+                 dest=Paths.libraries / coord.path)]
 
 
 def install_libraries(version: dict, dl: Downloader, skip: set[str] | None = None,
                       progress=None) -> None:
     tasks = []
     for lib in libraries_for(version):
-        t = _lib_task(lib, skip)
-        if t:
-            tasks.append(t)
+        tasks.extend(_lib_tasks(lib, skip))
     # 去重（同 path 只下一次）
     seen, uniq = set(), []
     for t in tasks:
@@ -56,6 +95,7 @@ def install_libraries(version: dict, dl: Downloader, skip: set[str] | None = Non
     print(f"  库文件 {len(uniq)} 个 / {human(total)}，开始下载…")
     t0 = time.time()
     dl.download_many(uniq, "libraries", progress)
+    _nl()
     dt = max(1e-6, time.time() - t0)
     print(f"  库文件完成：{dt:.0f}s（{human(total / dt)}/s，"
           f"峰值并发 {dl.stats.get('peak_workers', 0)}）")
@@ -129,6 +169,7 @@ def install_assets(version: dict, dl: Downloader, progress=None) -> None:
     try:
         dl.download_many(tasks, "assets", progress)
     except Exception as exc:
+        _nl()
         failed = [t for t, _ in dl.failed]
         names = [t.name for t in failed if t.name]
         print(f"  [warn] {len(failed)} 个资源下载失败：{exc}")
@@ -156,6 +197,7 @@ def install_assets(version: dict, dl: Downloader, progress=None) -> None:
             print(f"  [warn] 共 {len(still)} 个对象缺失，游戏仍可启动，"
                   "缺的可能显示为紫黑方块或没声音。")
 
+    _nl()
     dt = max(1e-6, time.time() - t0)
     peak = dl.stats.get("peak_workers", 0)
     rate = human(total / dt) + "/s" if total else "-"

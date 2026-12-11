@@ -36,24 +36,37 @@ _last_paint = [0.0]
 
 
 def _bar(done: int, total: int, name: str) -> None:
+    """单行进度。tty 里用 \\r 原地覆盖；重定向到日志时按 10% 档位一行一行打。
+
+    注意：不能再用 done>=total 当「收尾换行」的判据 —— 有些任务没有 size，
+    total 会比真实字节小，那样每下完一个文件都会误判成结束，刷出一整屏 100%。
+    """
     if not total:
         return
     import sys, time
-    now = time.time()
-    if not sys.stdout.isatty():  # 重定向到日志时只按 10% 打点
-        if int(done * 100 / total) // 10 == int((done) * 100 / total) // 10 and done < total:
-            if getattr(_bar, "_last", -1) == int(done * 100 / total) // 10:
-                return
-            _bar._last = int(done * 100 / total) // 10
-        else:
+    pct = min(100.0, done * 100.0 / total)
+    bar = "#" * int(pct // 4)
+    if not sys.stdout.isatty():
+        dec = int(pct) // 10
+        if done < total and getattr(_bar, "_last", -1) == dec:
             return
+        _bar._last = dec
+        print(f"  [{bar:<25}] {pct:5.1f}%  {name[:32]}", flush=True)
+        return
+    now = time.time()
     if done < total and now - _last_paint[0] < 0.1:  # 节流，避免刷屏
         return
     _last_paint[0] = now
-    pct = min(100.0, done * 100.0 / total)
-    bar = "#" * int(pct // 4)
-    print(f"\r  [{bar:<25}] {pct:5.1f}%  {name[:32]:<32}", end="" if done < total else "\n",
-          flush=True)
+    print(f"\r\x1b[K  [{bar:<25}] {pct:5.1f}%  {name[:32]}", end="", flush=True)
+
+
+def _bar_end() -> None:
+    """一批下载收尾：tty 里补一个换行，别让后面的统计行粘在进度条上。"""
+    import sys
+    _bar._last = -1
+    _last_paint[0] = 0.0
+    if sys.stdout.isatty():
+        print(flush=True)
 
 
 def cmd_versions(args) -> int:

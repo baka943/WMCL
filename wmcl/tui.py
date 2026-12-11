@@ -558,9 +558,6 @@ class TUI:
                 head = ("▸ " if sel else "  ") + m["name"]
                 pad = max(1, iw - dwidth(head) - dwidth(tail) - 1)
                 scr.put(x, y, fit(head + " " * pad + tail, iw), REVERSE if sel else 0)
-            if total > body_h:
-                top = int((body_h - 1) * self.mod_offset / max(1, total - body_h))
-                scr.put(x + iw - 1, body_y + top, "▌", MUTED)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
@@ -666,8 +663,11 @@ class TUI:
             scr.put(x + max(1, w - 3 - dwidth(tail)), y, tail, MUTED)
 
     def _modal_frame(self, x: int, y: int, w: int, h: int,
-                     title: str, note: str, brd: int) -> None:
-        """浮层边框：圆角 + 标题嵌在顶边，右边可带一句灰色说明。"""
+                     title: str, note: str, brd: int, sep: bool = True) -> None:
+        """浮层边框：圆角 + 标题嵌在顶边，右边可带一句灰色说明。
+
+        sep=False 用于没有列表的纯输入框（单行对话框），省掉那条分隔线。
+        """
         if w < 4 or h < 3:
             return
         scr = self.scr
@@ -682,9 +682,10 @@ class TUI:
             room = w - 4 - dwidth(title) - 2
             if dwidth(tail) <= room:
                 scr.put(x + w - 1 - dwidth(tail) - 1, y, tail, MUTED)
-        scr.put(x, y + 2, "├", brd)                      # 输入行与列表之间的分隔
-        scr.put(x + 1, y + 2, "╌" * (w - 2), MUTED)
-        scr.put(x + w - 1, y + 2, "┤", brd)
+        if sep and h > 3:
+            scr.put(x, y + 2, "├", brd)                  # 输入行与列表之间的分隔
+            scr.put(x + 1, y + 2, "╌" * (w - 2), MUTED)
+            scr.put(x + w - 1, y + 2, "┤", brd)
 
     def _section(self, x: int, y: int, width: int, title: str) -> None:
         """框内小标题：标题 + 一条淡淡的延伸线。"""
@@ -886,10 +887,6 @@ class TUI:
                 text = label
             scr.put(x, y, fit(text, w), REVERSE if selected else 0)
 
-        if total > body_h:                        # 右侧细滚动条
-            top = int((body_h - 1) * self.offset / max(1, total - body_h))
-            scr.put(x + w - 1, body_y + top, "▌", MUTED)
-
     # ---- 右栏：选中实例的配置（含 JVM 参数预览）
     def _draw_right(self, pos: dict) -> None:
         scr = self.scr
@@ -1083,7 +1080,7 @@ class TUI:
 
     # ------------------------------------------------------------ 输入
     def prompt(self, label: str, default: str = "", select: bool = True) -> str | None:
-        """底栏单行输入：回车确认、ESC 取消、退格删字、Ctrl-U 清空。
+        """浮窗单行输入：回车确认、ESC 取消、退格删字、Ctrl-U 清空。
 
         预填的默认值是「选中」状态（反色显示），敲第一个字就整段替换掉 ——
         以前是直接往预填文本后面追加，真机上改个名会变成
@@ -1092,24 +1089,47 @@ class TUI:
         scr, term = self.scr, self.term
         text = default
         fresh = bool(default) and select
-        y = scr.h - 1
-        uw = max(1, scr.w - 1)                # 最后一列不写
-        x0 = 2 + dwidth(label)
-        term.cursor(True)
+        term.cursor(True)                 # 输入框要看得见插入点，这里用真光标
+        size = (0, 0)
         try:
             while True:
-                scr.put(1, y, fit(" " + label, uw - 1), MUTED)
-                scr.put(x0, y, fit(text, max(0, uw - 2 - x0)), REVERSE if fresh else 0)
+                scr.resize()
+                h, w = scr.h, max(1, scr.w - 1)
+                win_w = min(max(40, dwidth(label) + 6), w - 4)
+                win_h = 3                          # 单行对话框：顶边 + 输入行 + 底边
+                note = "⏎ 确定  Esc 取消"
+                win_w = min(max(40, dwidth(label) + 6, dwidth(note) + 8), w - 4)
+                x0 = (w - win_w) // 2
+                y0 = max(1, (h - win_h) // 2)
+                if (scr.w, scr.h) != size:       # 背后铺主界面，之后每帧只重画浮窗
+                    self.draw()
+                    size = (scr.w, scr.h)
+                for yy in range(win_h):          # 抹掉上一帧浮窗
+                    scr.fill(x0, y0 + yy, win_w)
+                self._modal_frame(x0, y0, win_w, win_h,
+                                  clip(label, max(4, win_w - 4)), "", TITLE,
+                                  sep=False)
+                body_x, body_w = x0 + 2, max(0, win_w - 4)
+                # 不再画自绘的 ▏：这里开的是真光标，多一根竖线反而像两个插入点
+                shown = fit(text, body_w)
+                scr.put(body_x, y0 + 1, shown, REVERSE if fresh else 0)
+                foot = " ⏎ 确定  Esc 取消 "   # 底边留白处嵌入提示，别再单占一行
+                if dwidth(foot) <= win_w - 4:
+                    scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1,
+                            foot, MUTED)
                 scr.flush()
-                term.move(y, min(uw - 1, x0 + dwidth(text)))
-                key = term.key(3600)
+                term.move(y0 + 1, min(body_x + dwidth(shown), x0 + win_w - 2))
+                key = term.key(0.5)
+                if key is None:                  # 没按键：顶栏时钟照走
+                    self._draw_clock()
+                    continue
                 if key in (ESC, CTRL_C):
                     return None
                 if key in (ENTER, CTRL_D):
                     return text.strip()
                 if key == BACKSPACE:
                     text, fresh = ("", False) if fresh else (text[:-1], False)
-                elif key == "\x15":                # Ctrl-U 清空
+                elif key == "\x15":               # Ctrl-U 清空
                     text, fresh = "", False
                 elif key in (LEFT, HOME, DOWN, UP, END, PGDN, PGUP):
                     continue
@@ -1117,8 +1137,9 @@ class TUI:
                     text, fresh = (key, False) if fresh else (text + key, False)
         finally:
             term.cursor(False)
-            self.draw()                  # 关掉浮窗：把主界面刷回去，别留残影
+            self.draw()                       # 关掉浮窗，主界面刷回去
             scr.flush()
+
 
     def confirm(self, label: str) -> bool:
         """底栏反色单键确认，y/Y 为真，其余（含 ESC）为假。"""
@@ -1232,7 +1253,7 @@ class TUI:
         values = [it[1] if isinstance(it, tuple) else it for it in items]
         sel = max(0, min(start, len(items) - 1)) if items else 0
         top, filt = 0, ""
-        term.cursor(True)
+        term.cursor(True)                # 过滤输入用真光标，每帧钉到文本末尾
         size = (0, 0)                    # 已经铺好主界面的尺寸；0,0 表示还没铺
         try:
             while True:
@@ -1268,9 +1289,8 @@ class TUI:
                 self._modal_frame(x0, y0, win_w, win_h, title, note, TITLE if modal else MUTED)
 
                 body_x, body_w = x0 + 2, max(0, win_w - 4)
-                scr.put(body_x, y0 + 1, "▏", TITLE)        # 输入框光标
-                scr.put(body_x + 1, y0 + 1, fit(filt or i18n.t("输入可过滤"), body_w - 1),
-                        LABEL if filt else MUTED)
+                scr.put(body_x, y0 + 1, fit(filt or i18n.t("输入可过滤"), body_w),
+                        LABEL if filt else MUTED)   # 空过滤时显示灰色占位，光标仍停在最左
 
                 for r in range(rows):
                     i = top + r
@@ -1279,9 +1299,6 @@ class TUI:
                     scr.put(body_x, y0 + 3 + r,
                             fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
                             REVERSE if i == sel else 0)
-                if len(view) > rows:                        # 滚动条
-                    bar = int((rows - 1) * top / max(1, len(view) - rows))
-                    scr.put(x0 + win_w - 2, y0 + 3 + bar, "▌", MUTED)
                 if not view:
                     scr.put(body_x, y0 + 3, clip(" " + i18n.tf("没有匹配的版本，⏎ 就用「{q}」", q=filt),
                                                  body_w), WARN)
@@ -1292,6 +1309,7 @@ class TUI:
                 scr.put(x0 + max(1, (win_w - dwidth(line)) // 2), y0 + win_h - 1,
                         clip(line, max(1, win_w - 2)), MUTED)
                 scr.flush()
+                term.move(y0 + 1, min(body_x + dwidth(filt), x0 + win_w - 2))
                 key = term.key(0.5)
                 if key is None:                 # 没按键：顺手把顶栏时钟走一格
                     if modal:

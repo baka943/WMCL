@@ -48,11 +48,10 @@ def _collect_libraries(version: dict) -> tuple[list[str], list[str]]:
                     cp.append(str(p))
             except ValueError:
                 pass
-        # 老版本通过 natives 字段指定平台包
-        nat = lib.get("natives")
-        if nat:
-            cls = nat.get("linux") or nat.get("windows") or ""
-            cls = cls.replace("${arch}", "64" if sys.maxsize > 2**32 else "32")
+        # 老版本通过 natives 字段指定平台包（与 install 用同一套判定，避免装的/用的对不上）
+        from .install import natives_key
+        cls = natives_key(lib)
+        if cls:
             classifiers = (lib.get("downloads") or {}).get("classifiers") or {}
             if cls in classifiers:
                 p = Paths.libraries / classifiers[cls]["path"]
