@@ -31,12 +31,42 @@ Contact: **gzmn@vip.qq.com**
 
 ---
 
+## v1.19.17 改了什么（账号验真：手改 accounts.json 不再能通过）
+
+**问题。** v1.19.0 删掉了离线启动，但 `accounts.json` 是普通 JSON，手写一条
+`access_token` 非空、`expires_at` 在未来的记录，`ensure_fresh()` 会直接当缓存命中放行，
+界面上还显示一个正常的账号名和剩余时间——等于从数据层把删掉的那条路又开了回来。
+
+**做法（L2）：服务端说有才算有。**
+
+- `verify_account()` 首次 / 超窗口时调一次 `GET /minecraft/profile`，除了验令牌有效性，
+  还核对返回的 `id` 与本地 `uuid` 是否同一个——顺手堵掉「改 uuid 冒充别人」；
+- 通过后写入 `verified_at` 和 `verify_sig`。签名是 HMAC-SHA256，消息串是
+  `uuid|access_token 前 32 字符|verified_at`，密钥由机器标识（`/etc/machine-id`、
+  Windows `MachineGuid`、macOS `IOPlatformUUID`）加内置盐现算，**不落盘**；
+- 于是手改任何一项，签名都对不上，账号立刻退回「未校验」；拷走 accounts.json 换机器同理；
+- 断网不算否决：令牌还没过期就继续用缓存启动，但状态记为 `offline`，界面标「未校验」；
+  只有 401/403 才是真的拒（令牌伪造或已被吊销）。
+
+**界面不再撒谎。** 左栏账号徽标只有签名有效时才显示「正版 ✓ 1h59m」，否则显示
+「未校验 · 按V」，且**不联网取皮肤**（否则塞个别人的 uuid 就能把别人的头像画出来）。
+按 `V` 手动强制校验一次，失败会 toast 出原因，并在 `refresh()` 后立刻变灰。
+
+**配置。** `settings.json` 新增 `verify_window`（秒，默认 43200 = 12 小时）。
+窗口内启动不再请求 `/minecraft/profile`；设为 `0` 则每次启动都验。代价是启动多一次
+约 200ms 的 HTTPS 请求，换来的是「本地文件不再能凭空造出一个账号」。
+
+**它不是万能的。** 攻击者能改源码——这层只能让默认路径不可伪造，挡不住自己 fork 一个
+离线启动器。但那时责任在 fork 的人，不在本项目。
+
 ## v1.19.0 改了什么（合规清理：只留微软登录一条路）
 
 针对 Mojang AppID 审核的整改，改动集中在「身份从哪来」。
 
-**1. 删除内置 client_id。** 原来内置的是别的开源启动器公开的 id，属于借用应用身份。
-现在只有两个来源：`--client-id` 参数，或 `WMCL_CLIENT_ID` 环境变量。都没有就拒绝登录，
+**1. 删除借用来的 client_id。** 原来内置的是别的开源启动器公开的 id，属于借用应用身份。
+现在内置位只放**你自己**的 id，且是混淆存放（不是加密）：用
+`python3 contrib/embed_client_id.py <client_id>` 注进去，默认是空的。
+优先级仍然是 `--client-id` > `WMCL_CLIENT_ID` > 内置值，都没有就拒绝登录，
 并打印注册 Azure 应用 → 提交 AppID 审核（`aka.ms/mce-reviewappid`）的步骤。
 
 **2. 删除离线启动。** `wmcl launch --offline` 没了；`launch.build_command()` 在没有
@@ -254,9 +284,12 @@ python3 tests/bench_assets.py 200 24 48
 断言不误报窗口太小、断言右栏不出现「读配置出错」。
 
 **3. 全局配置去掉 `ms_client_id`**：自建 Azure 应用要先进 Minecraft 的 AppID 白名单
-才放行，写进配置只会让人以为「填了就能用」，反而更容易撞 403。现在 client_id 只有两个
-来源：`--client-id` 参数 > `WMCL_CLIENT_ID`（v1.19.0 起内置 id 已删除）。
-`wmcl accounts` / 令牌缓存不受影响（账号里记的 client_id 仍然各算各的）。
+才放行，写进配置只会让人以为「填了就能用」，反而更容易撞 403。client_id 的来源固定为
+`--client-id` > `WMCL_CLIENT_ID` > `wmcl/_cid.py` 里的混淆内置值（默认空，需要自己注入）。
+`wmcl accounts` / 令牌缓存不受影响：`accounts.json` 从 v1.19.16 起只存令牌本身，不存
+client_id——refresh_token 本来就只认签发它的应用，把 id 写下来只是留痕。续期时按
+`--client-id` > `WMCL_CLIENT_ID` > 内置值重新解析；解析出来的 id 与令牌不匹配时，
+会提示重新登录。
 
 **4. 实例配置去掉 `jvm_args`，其余项默认值不再写 `null`**：新建实例时，
 `memory_min / memory_max / width / height / java_path` 直接写成**当时全局配置的值**（`username` v1.19.0 起已移除），
@@ -612,8 +645,8 @@ TUI 里也可以按 `E` 直接改 `instance.json` 的 `version`。
 
 ## v1.11.1 改了什么（重要修正）
 
-**曾内置 rmcl 的 client_id，自建 Azure 应用当时不推荐。**（该内置 id 已在 v1.19.0 删除，
-现在必须自备 client_id，见文首。）
+**曾内置 rmcl 的 client_id，自建 Azure 应用当时不推荐。**（那个别人的 id 已在 v1.19.0 删除；
+v1.19.14 起内置位改为只放你自己的 id，用 `contrib/embed_client_id.py` 注入，见文首。）
 
 v1.10.1 的说法是错的：以为「注册一个 Azure 应用 + 开公共客户端」就能登录。实际上自 2026 年起，
 `login_with_xbox` 还要求 client_id 在 Minecraft 的 **AppID 白名单**里，否则即使

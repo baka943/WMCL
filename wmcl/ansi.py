@@ -229,6 +229,26 @@ def tail_fit(s: str, width: int) -> str:
     return "…" + "".join(reversed(out))
 
 
+def crop_around(s: str, cur: int, width: int) -> tuple[str, int]:
+    """把字符串以「字符索引 cur 处的插入点」为中心裁进 width 列。
+
+    返回 (可见串, 插入点在可见串里的显示列)。插入点永远落在 [0, width-1]，
+    中间插入时光标不会跑出框外，也不会出现「一个字在框里、光标在框外」。
+    """
+    if width <= 0:
+        return "", 0
+    cur = max(0, min(cur, len(s)))
+    start = 0
+    w_pre = dwidth(s[:cur])
+    if w_pre > width - 1:                       # 光标离左边界太远，先把开头吃掉
+        start, w_pre = cur, 0
+        while start > 0 and w_pre + char_width(s[start - 1]) <= width - 2:
+            start -= 1
+            w_pre += char_width(s[start])
+    ell = "…" if start > 0 else ""
+    return ell + clip(s[start:], width - dwidth(ell)), dwidth(ell) + w_pre
+
+
 def fit(s: str, width: int) -> str:
     """按显示宽度截断并补齐空格。"""
     out, w = [], 0

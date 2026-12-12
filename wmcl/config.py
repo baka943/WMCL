@@ -118,12 +118,16 @@ DEFAULTS = {
     # 三栏宽度权重，左:中:右；0 = 不显示该栏（中栏至少 0.1）
     # [1, 2, 2] 是默认观感：实例列表拿到一半，配置栏和用户栏各四分之一
     "columns": [1, 2, 2],
+    # 账号「已验证」的有效窗口（秒）：窗口内启动不再问 /minecraft/profile。
+    # 0 = 每次启动都验；调大省一次请求，但手改的账号在窗口内仍可能被当成已验。
+    "verify_window": 43200,
 }
 
 # 首次运行时写进 settings.json 的键：只放用户真正会调的东西。
 # 身份一律来自 accounts.json 里的微软登录结果，settings 里不存任何用户名/令牌。
 SETTINGS_KEYS = ("source", "java_path", "memory_min", "memory_max",
-                 "width", "height", "jvm_args", "env", "lang", "theme", "columns")
+                 "width", "height", "jvm_args", "env", "lang", "theme", "columns",
+                 "verify_window")
 
 
 def ensure_settings() -> Path | None:

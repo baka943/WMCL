@@ -40,9 +40,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__, auth, config, crash as crash_mod, i18n, instance as instance_cfg, java as java_mod, skin
-from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DOWN, END, ENTER, ERR, ESC, HOME, LABEL,
-                   LEFT, MUTED, OK, PGDN, PGUP, REVERSE, TITLE, UP, WARN,
-                   Screen, Term, clip, dwidth, fit, rgb, tail_fit, wrap)
+from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
+                   LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
+                   Screen, Term, clip, crop_around, dwidth, fit, rgb, tail_fit, wrap)
 from . import ansi, theme
 from .config import Paths
 from .doctor import run as run_doctor
@@ -194,6 +194,7 @@ _MAIN_KEYS = {
     "e": "act_settings",
     "E": "act_edit",
     "a": "act_accounts",
+    "V": "act_verify",
     "L": "_login",
     "d": "act_doctor",
     "c": "act_crash",
@@ -567,8 +568,9 @@ class TUI:
     def _ensure_avatar(self) -> list:
         """未登录：固定紫黑棋盘格，绝不联网；已登录：后台线程取官方皮肤，先给占位像素。"""
         acc = auth.active_account()
-        if not acc:
-            return skin.offline_cells()           # 老机器 / 没网也能立刻画出来
+        if not acc or auth.verification(acc) != "verified":
+            # 没验过的账号不联网取皮肤：否则手改 JSON 塞个别人的 uuid 就能把别人脑袋画出来
+            return skin.offline_cells()
         uuid = acc.get("uuid") or ""
         if uuid != self._avatar_key:
             self._avatar_key = uuid
@@ -781,9 +783,18 @@ class TUI:
         rows.skip(1)
 
     def _account_badge(self, acc: dict | None, w: int) -> tuple[str, int]:
-        """名字下面那行：正版剩余时间 / 需要续期 / 未登录提示。"""
+        """名字下面那行：校验状态 + 正版剩余时间。
+
+        承诺只写能兑现的：签名对不上（手改 accounts.json、拷别人的文件）就不能显示
+        「正版 ✓」，哪怕 expires_at 写着未来。这里是这个洞的界面出口。
+        """
         if not acc:
             return i18n.t("L 登录"), MUTED
+        state = auth.verification(acc)
+        if state != "verified":
+            if w < 14:
+                return i18n.t("未校验"), WARN
+            return i18n.t("未校验 · 按V" if state == "none" else "需重验 · 按V"), WARN
         rem = auth.token_remaining(acc)
         if rem <= 0:
             return i18n.t("需续期"), WARN
@@ -1080,15 +1091,15 @@ class TUI:
 
     # ------------------------------------------------------------ 输入
     def prompt(self, label: str, default: str = "", select: bool = True) -> str | None:
-        """浮窗单行输入：回车确认、ESC 取消、退格删字、Ctrl-U 清空。
+        """浮窗单行输入：回车确认、ESC 取消；←/→/Home/End/Delete 按字符移动与删除。
 
         预填的默认值是「选中」状态（反色显示），敲第一个字就整段替换掉 ——
         以前是直接往预填文本后面追加，真机上改个名会变成
         `neoforge-26.2.0.96neoforge26.2` 这种拼接串，目录名一错版本就找不到。
         """
         scr, term = self.scr, self.term
-        text = default
-        fresh = bool(default) and select
+        buf, cur = default, len(default)  # buf 是整段文本，cur 是字符索引（不是显示列）
+        fresh = bool(default) and select  # 预填整段选中：任意编辑先整段换掉
         term.cursor(True)                 # 输入框要看得见插入点，这里用真光标
         term.cursor_shape(0)              # 用终端自己的光标形状，别改成细竖线（高分屏上几乎看不见）
         size = (0, 0)
@@ -1111,7 +1122,7 @@ class TUI:
                                   sep=False)
                 body_x, body_w = x0 + 2, max(0, win_w - 4)
                 # 不再画自绘的 ▏：这里开的是真光标，多一根竖线反而像两个插入点
-                shown = tail_fit(text, body_w)   # 长名字从尾部显示，插入点永远在框里
+                shown, cur_col = crop_around(buf, cur, body_w)  # 插入点居中裁剪
                 scr.put(body_x, y0 + 1, shown, REVERSE if fresh else 0)
                 foot = " ⏎ 确定  Esc 取消 "   # 底边留白处嵌入提示，别再单占一行
                 if dwidth(foot) <= win_w - 4:
@@ -1119,7 +1130,9 @@ class TUI:
                             foot, MUTED)
                 scr.flush()
                 term.cursor(True)              # 每帧补一次：任何路径关了光标都在这儿拉回来
-                term.move(y0 + 1, min(body_x + dwidth(shown), x0 + win_w - 2))
+                # 整段选中时光标站队尾（跟反色块对齐），否则钉在真实插入点
+                term.move(y0 + 1, min(body_x + (dwidth(buf) if fresh else cur_col),
+                                      x0 + win_w - 2))
                 key = term.key(0.5)
                 if key is None:                  # 没按键：顶栏时钟照走
                     self._draw_clock()
@@ -1127,15 +1140,33 @@ class TUI:
                 if key in (ESC, CTRL_C):
                     return None
                 if key in (ENTER, CTRL_D):
-                    return text.strip()
-                if key == BACKSPACE:
-                    text, fresh = ("", False) if fresh else (text[:-1], False)
-                elif key == "\x15":               # Ctrl-U 清空
-                    text, fresh = "", False
-                elif key in (LEFT, HOME, DOWN, UP, END, PGDN, PGUP):
+                    return buf.strip()
+                if key in (LEFT, RIGHT):
+                    fresh = False
+                    cur = max(0, cur - 1) if key == LEFT else min(len(buf), cur + 1)
+                elif key == HOME:
+                    fresh, cur = False, 0
+                elif key == END:
+                    fresh, cur = False, len(buf)
+                elif key in (DOWN, UP, PGDN, PGUP):
                     continue
+                elif key == BACKSPACE:
+                    if fresh:
+                        buf, cur, fresh = "", 0, False
+                    elif cur:
+                        buf, cur = buf[:cur - 1] + buf[cur:], cur - 1
+                elif key == DELETE:
+                    if fresh:
+                        buf, cur, fresh = "", 0, False
+                    elif cur < len(buf):
+                        buf = buf[:cur] + buf[cur + 1:]
+                elif key == "\x15":               # Ctrl-U：删到行首（光标后的留着）
+                    buf, cur, fresh = buf[cur:], 0, False
                 elif isinstance(key, str) and len(key) == 1 and key.isprintable():
-                    text, fresh = (key, False) if fresh else (text + key, False)
+                    if fresh:                      # 预填整段选中，第一个字整段替换
+                        buf, cur, fresh = key, 1, False
+                    else:                          # 插在光标处，不是追加到末尾
+                        buf, cur = buf[:cur] + key + buf[cur:], cur + 1
         finally:
             term.cursor_shape(0)              # 还原终端默认光标
             term.cursor(False)
@@ -1565,6 +1596,21 @@ class TUI:
         if not (Paths.versions / ver / f"{ver}.json").exists():
             return self.toast(i18n.tf("已改名为 {name}，但版本找不到，按 E 修 version", name=p.name))
         self.toast(i18n.tf("已改名为 {name}", name=p.name))
+
+    def act_verify(self) -> None:
+        """V：让服务端确认当前账号的令牌，顺便揭穿手改的 accounts.json。"""
+        acc = auth.active_account()
+        if not acc:
+            return self.toast(i18n.t("先登录"))
+        self.toast(i18n.t("正在校验…"))
+        try:
+            acc, state = auth.verify_account(acc, force=True, out=lambda m: None)
+        except auth.AuthError as exc:
+            self.refresh()
+            return self.toast(str(exc).splitlines()[0])
+        self.refresh()
+        self.toast(i18n.t("校验通过") if state != "offline"
+                   else i18n.t("网络不可用，先用本地缓存"))
 
     def act_edit(self) -> None:
         """E：编辑当前实例的 instance.json。"""

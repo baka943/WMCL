@@ -168,6 +168,8 @@ def cmd_login(args) -> int:
         return 2
     if source == "env":
         print(f"  client_id 来自环境变量 {auth.CLIENT_ID_ENV}")
+    elif source == "builtin":
+        print("  client_id 来自内置值（混淆存储，实验性；可在 Azure 侧随时吊销）")
     auth.login(client_id)
     return 0
 
@@ -179,10 +181,7 @@ def cmd_accounts(args) -> int:
         return 0
     for a in store["accounts"]:
         mark = "*" if a["uuid"] == store.get("active") else " "
-        cid = a.get("client_id", "")
-        tag = (cid[:8] + "…") if cid else "未记录 client_id"
-        print(f" {mark} {a['name']:<18} {a['uuid']}  "
-              f"[{tag}]  {auth.token_state(a)}")
+        print(f" {mark} {a['name']:<18} {a['uuid']}  {auth.token_state(a)}")
     print("\n* 为当前使用账号；wmcl switch <名字> 切换")
     return 0
 

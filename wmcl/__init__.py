@@ -5,7 +5,7 @@
 BMCLAPI 优先、原生 Wayland、实例级 JVM 参数、微软正版登录。
 """
 
-__version__ = "1.19.13"
+__version__ = "1.19.17"
 
 from .config import Paths, load_settings, save_settings  # noqa: F401
 from .meta import Meta  # noqa: F401

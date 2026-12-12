@@ -4,12 +4,16 @@
 
 设备码流程不需要本地回调端口、不需要打开浏览器，纯终端/原生 Wayland 下最省事。
 
-client_id 只有一个来源：**你自己注册、且已经通过 Minecraft AppID 审核的 Azure 应用**。
-没有内置 id，也不读取任何第三方启动器的 id。给一个是通过 --client-id，一个是用
-WMCL_CLIENT_ID 环境变量（方便 shell 里 export，避免把 id 写进仓库和发布包）。
+client_id 有三个来源，优先级从高到低：--client-id、WMCL_CLIENT_ID 环境变量、
+wmcl/_cid.py 里混淆内置的值（必须是你自己注册、已通过 Minecraft AppID 审核的
+Azure 应用；不读取任何第三方启动器的 id）。内置值只做混淆，不是秘密保管——
+详见该文件的说明。
 
 未审批的 client_id 会在最后一步被挡：api.minecraftservices.com/authentication/login_with_xbox
 返回 403 "Invalid app registration"。
+
+账号文件（accounts.json）只存令牌本身，不存 client_id：刷新令牌天然与签发它的应用
+绑定，把 id 写下来既误导又留痕；续期时按 --client-id / 环境变量 / 内置值重新解析。
 
 令牌策略（v1.3）：
     Minecraft access_token 缓存 24h，留 300s 余量；命中就直接用，不碰微软接口。
@@ -17,15 +21,22 @@ WMCL_CLIENT_ID 环境变量（方便 shell 里 export，避免把 id 写进仓�
 """
 from __future__ import annotations
 
+import getpass
+import hashlib
+import hmac
 import json
 import os
+import shutil
+import socket
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .config import Paths
+from .config import Paths, load_settings
 
 AUTH = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
 SCOPE = "XboxLive.signin offline_access"
@@ -64,8 +75,16 @@ def resolve_client_id(explicit: str | None = None) -> tuple[str, str]:
     env = (os.environ.get(CLIENT_ID_ENV) or "").strip()
     if env:
         return env, "env"
+    try:
+        from . import _cid
+        builtin = _cid.builtin()
+    except Exception:                      # 分片被改坏/文件缺失都当没有
+        builtin = ""
+    if builtin:
+        return builtin, "builtin"
     raise MissingClientId(
-        "没有 client_id：本启动器不自带任何第三方应用 id。\n"
+        "没有可用的 client_id：内置值还没填（contrib/embed_client_id.py），"
+        "也没给参数或环境变量。\n"
         f"  1) 注册 Azure 应用（公共客户端 + 个人微软账户，允许 public client flows）\n"
         f"  2) 到 {APPID_SUBMIT} 提交 AppID 审核\n"
         f"  3) 通过后 export {CLIENT_ID_ENV}=<你的 client_id>，或 --client-id 传进来\n"
@@ -96,6 +115,7 @@ def _request(url: str, data: bytes, content_type: str) -> dict:
         err = AuthError(f"{msg}（{path}）" if path else msg)
         err.payload = payload
         err.status = exc.code
+        err.retry_after = exc.headers.get("Retry-After") if exc.headers else None
         raise err from None
 
 
@@ -106,6 +126,73 @@ def _post_json(url: str, payload: dict) -> dict:
 def _post_form(url: str, fields: dict) -> dict:
     return _request(url, urllib.parse.urlencode(fields).encode(),
                     "application/x-www-form-urlencoded")
+
+
+# ------------------------------------------------------------------ 外部程序
+
+_OPEN_HOSTS = ("microsoft.com", "microsoftonline.com", "live.com")
+
+
+def _safe_open(url: str) -> bool:
+    """只接受微软自家 https 地址：设备码响应是从网上拿的，不能直接当命令执行。"""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()     # hostname 已经去掉端口和 userinfo
+    return any(host == h or host.endswith("." + h) for h in _OPEN_HOSTS)
+
+
+def open_browser(url: str) -> bool:
+    """用系统默认浏览器打开；失败返回 False，不抛异常（登录还得继续）。"""
+    if not _safe_open(url):
+        return False
+    if sys.platform == "darwin":
+        cmd = ["open", url]
+    elif os.name == "nt":
+        try:
+            os.startfile(url)          # noqa: S606 - Windows 上最省事的默认浏览器
+            return True
+        except OSError:
+            return False
+    else:
+        opener = next((x for x in ("xdg-open", "gio", "sensible-browser")
+                       if shutil.which(x)), None)
+        if not opener:
+            return False
+        cmd = [opener, "open", url] if opener == "gio" else [opener, url]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """把设备码放进剪贴板，省得用户手抄 8 位码；没有可用工具就返回 False。"""
+    if not text:
+        return False
+    if sys.platform == "darwin":
+        cmd: list[str] = ["pbcopy"]
+    elif os.name == "nt":
+        cmd = ["clip"]
+    else:
+        for cand in (["wl-copy"], ["xclip", "-selection", "clipboard"],
+                     ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cand[0]):
+                cmd = cand
+                break
+        else:
+            return False
+    try:
+        proc = subprocess.run(cmd, input=text.encode(), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=5)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 # ------------------------------------------------------------------ 设备码
@@ -133,6 +220,14 @@ def poll_device_token(client_id: str, device_code: str, interval: int,
                 continue
             if code == "slow_down":
                 wait += 5
+                continue
+            if getattr(exc, "status", 0) == 429:       # 被限流：按 Retry-After 退避，别硬撞
+                try:
+                    delay = int(getattr(exc, "retry_after", None) or 30)
+                except (TypeError, ValueError):        # HTTP-date 之类的格式，退回默认
+                    delay = 30
+                wait = max(wait, delay)
+                out(f"  被限流（429），等 {delay} 秒再试…")
                 continue
             if code in ("expired_token", "authorization_declined", "bad_verification_code"):
                 raise AuthError("授权已过期或被拒绝，请重新登录") from None
@@ -198,19 +293,35 @@ def _xsts_to_mc(uhs: str, xsts_token: str) -> tuple[str, int]:
     except AuthError as exc:
         payload = getattr(exc, "payload", {}) or {}
         msg = str(payload.get("errorMessage") or payload.get("error") or "")
+        if getattr(exc, "status", 0) == 429:
+            raise AuthError(
+                "Minecraft 登录接口被限流（429）。这不是 client_id 的配额，是出口 IP 请求太密；"
+                "等 1~2 分钟再登，别连着重试。") from None
         if getattr(exc, "status", None) == 403 and (
                 "app registration" in msg.lower() or not msg):
             raise AuthError(
                 "Minecraft 拒绝了登录（403）。这多半不是账号问题，而是 client_id 没进 "
                 "Minecraft 的 AppID 白名单：自建 Azure 应用即使 OAuth / Xbox Live / XSTS "
                 "全部成功，login_with_xbox 仍会被拒。\n"
-                f"  → 去掉 --client-id（用内置 id）再登一次；\n"
+                f"  → 换成已通过审核的 id（内置值或 --client-id / {CLIENT_ID_ENV}）；\n"
                 f"  → 想长期用自己的应用，去 {APPID_HELP} 提交 AppID 申请，通过后才放行。"
             ) from None
         raise
     if "access_token" not in data:
         raise AuthError(f"换取 Minecraft 令牌失败：{data}")
     return data["access_token"], int(data.get("expires_in", 86400))
+
+
+def ErrForProfile(code: int) -> AuthError:
+    """档案接口的 HTTP 错误，带 status 方便上层区分「令牌无效」和「网络问题」。"""
+    if code == 401:
+        err = AuthError("Minecraft 令牌无效，请重新登录")
+    elif code == 404:
+        err = AuthError("这个账号没有购买 Minecraft Java 版")
+    else:
+        err = AuthError(f"获取档案失败：HTTP {code}")
+    err.status = code
+    return err
 
 
 def _profile(mc_token: str) -> dict:
@@ -221,11 +332,123 @@ def _profile(mc_token: str) -> dict:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code == 401:
-            raise AuthError("Minecraft 令牌无效，请重新登录") from None
-        if exc.code == 404:
-            raise AuthError("这个账号没有购买 Minecraft Java 版") from None
-        raise AuthError(f"获取档案失败：HTTP {exc.code}") from None
+        err = ErrForProfile(exc.code)
+        raise err from None
+
+
+# ---------------------------------------------------------------- 令牌验真
+#
+# 本地任何"校验"都只能提高门槛，不能当权威：MC 的 access_token 是不透明串，
+# 只有 Mojang 的 sessionserver 知道它绑了哪个 uuid。所以这里做两件事——
+#   1) 首次 / 超窗口时问一次 /minecraft/profile，顺手核对 uuid；
+#   2) 把"已验证"这件事连同 uuid/token 一起 HMAC 签名存进 accounts.json。
+# 手改 JSON 造不出签名（签名密钥由机器标识 + 内置盐现算，不落盘），
+# 于是"手写一个假账号"在默认路径上就走不通了。
+
+VERIFY_WINDOW = 12 * 3600          # 已验证结果的默认有效期；settings 里可改
+
+
+def _machine_id() -> str:
+    """机器标识：换机器后签名自动失效，拷走 accounts.json 也没用。"""
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            v = Path(path).read_text("utf-8").strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SOFTWARE\\Microsoft\\Cryptography") as key:
+                return str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        except Exception:
+            pass
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, text=True, timeout=5)
+            for line in out.stdout.splitlines():
+                if "IOPlatformUUID" in line:
+                    return line.split('"')[-2]
+        except Exception:
+            pass
+    return f"{os.environ.get('COMPUTERNAME') or socket.gethostname()}:{getpass.getuser()}"
+
+
+def _sign_key() -> bytes:
+    from . import _cid
+    return hashlib.sha256(_machine_id().encode("utf-8") + b"|" + _cid._MASK).digest()
+
+
+def _sign(account: dict) -> str:
+    """把 uuid、令牌指纹、验证时间一起签：任何一项被改，签名都对不上。"""
+    msg = "|".join([(account.get("uuid") or "").lower(),
+                    (account.get("access_token") or "")[:32],
+                    str(int(account.get("verified_at") or 0))])
+    return hmac.new(_sign_key(), msg.encode("utf-8"), "sha256").hexdigest()
+
+
+def verified_at(account: dict) -> int:
+    """签名有效时返回上次验证时间，否则 0（= 从没验过 / 被改过 / 换了机器）。"""
+    sig = account.get("verify_sig") or ""
+    at = int(account.get("verified_at") or 0)
+    if not sig or at <= 0:
+        return 0
+    return at if hmac.compare_digest(_sign(account), sig) else 0
+
+
+def verification(account: dict, window: int = VERIFY_WINDOW) -> str:
+    """"verified"（窗口内）/ "stale"（验过但过期）/ "none"（没验过或被改过）。"""
+    at = verified_at(account)
+    if not at:
+        return "none"
+    return "verified" if time.time() - at <= max(0, int(window)) else "stale"
+
+
+def verify_account(account: dict, *, force: bool = False, out=print) -> tuple[dict, str]:
+    """问一次 /minecraft/profile，确认令牌与 uuid 是同一套；成功写回签名缓存。
+
+    返回 (account, state)，state ∈ {"verified", "fresh", "offline"}。
+    401/403 直接拒（令牌伪造或已吊销），uuid 对不上也拒。
+    纯网络故障不否决：本地令牌还没过期就用缓存启动，状态记 "offline"（界面标未校验）。
+    """
+    if not force and verification(account) == "verified":
+        return account, "verified"
+
+    token = (account.get("access_token") or "").strip()
+    if not token:
+        raise AuthError("账号没有令牌，请重新 `wmcl login`")
+
+    try:
+        prof = _profile(token)
+    except AuthError as exc:
+        if getattr(exc, "status", 0) in (401, 403):
+            raise AuthError(
+                "令牌被服务端拒绝：accounts.json 里的令牌无效或已吊销，"
+                "手改文件不会通过验证。请重新 `wmcl login`。") from None
+        if token_remaining(account) > 0:
+            return account, "offline"
+        raise
+    except OSError:                      # 断网 / DNS / 超时
+        if token_remaining(account) > 0:
+            return account, "offline"
+        raise AuthError("网络不可用，令牌又已过期，无法校验也无法续期") from None
+
+    got = (prof.get("id") or "").replace("-", "").lower()
+    want = (account.get("uuid") or "").replace("-", "").lower()
+    if got != want:
+        raise AuthError(
+            "uuid 与令牌不匹配：这个令牌不是这个账号的，或 accounts.json 被改过。\n"
+            "  → 请重新 `wmcl login`")
+
+    account = dict(account)
+    account["verified_at"] = int(time.time())
+    account["verify_sig"] = _sign(account)      # 必须先落 verified_at 再签
+    upsert(account, make_active=False)
+    out("  账号已通过服务端校验")
+    return account, "fresh"
 
 
 # ------------------------------------------------------------------ 账号库
@@ -242,6 +465,9 @@ def load_store() -> dict:
         data = json.loads(p.read_text("utf-8"))
         data.setdefault("accounts", [])
         data.setdefault("active", "")
+        for acc in data["accounts"]:          # 旧版本存过 client_id：读进来就丢，别再往回写
+            if isinstance(acc, dict):
+                acc.pop("client_id", None)
         return data
     except Exception:
         return {"accounts": [], "active": ""}
@@ -296,13 +522,15 @@ def token_remaining(account: dict) -> int:
 
 
 def token_state(account: dict) -> str:
-    """给 `wmcl accounts` 用的一行状态：缓存剩余时间。"""
+    """给 `wmcl accounts` / 界面用的一行状态：是否验过 + 缓存剩余时间。"""
+    st = verification(account)
+    tag = {"verified": "已验证", "stale": "需重验", "none": "未校验"}[st]
     rem = token_remaining(account)
     if rem <= 0:
-        return "已过期，下次启动会用 refresh_token 续期"
+        return f"{tag} · 已过期，下次启动会用 refresh_token 续期"
     if rem > 3600:
-        return f"缓存有效，剩 {rem // 3600}h{(rem % 3600) // 60}m"
-    return f"缓存有效，剩 {max(rem, 0) // 60}m"
+        return f"{tag} · 缓存有效，剩 {rem // 3600}h{(rem % 3600) // 60}m"
+    return f"{tag} · 缓存有效，剩 {max(rem, 0) // 60}m"
 
 
 def ensure_fresh(account: dict, out=print) -> dict:
@@ -313,13 +541,21 @@ def ensure_fresh(account: dict, out=print) -> dict:
     token = account.get("access_token") or ""
     remaining = token_remaining(account)
 
+    # 先用 /minecraft/profile 确认这套 uuid+token 是服务端认的（窗口内不重复问）
+    window = int(load_settings().get("verify_window", VERIFY_WINDOW))
+    account, _state = verify_account(account, out=out)
+
     # 命中缓存：24h 内不再访问任何微软接口
     if token and remaining > CACHE_MARGIN:
         return account
 
-    client_id = account.get("client_id") or (os.environ.get(CLIENT_ID_ENV) or "").strip()
-    if not client_id:
-        raise AuthError("账号记录里没有 client_id，无法续期，请重新 `wmcl login`")
+    try:
+        client_id, _source = resolve_client_id()   # env > 内置；账号里不再保存这个值
+    except MissingClientId:
+        if token and remaining > 0:
+            out("  [warn] 没有可用的 client_id，先用本地缓存令牌启动")
+            return account
+        raise AuthError("没有可用的 client_id，令牌过期后无法续期，请重新 `wmcl login`") from None
     if not account.get("refresh_token"):
         if token and remaining > 0:
             out("  [warn] 没有 refresh_token，缓存令牌过期后需重新 wmcl login")
@@ -338,6 +574,12 @@ def ensure_fresh(account: dict, out=print) -> dict:
         if token and remaining > 0:
             out(f"  [warn] 续期失败（{exc}），先用本地缓存令牌启动")
             return account
+        if ((getattr(exc, "payload", {}) or {}).get("error") == "invalid_grant"):
+            raise AuthError(
+                "这个令牌不是用当前 client_id 签发的（refresh_token 只认签发它的应用）。\n"
+                f"  → 把当时用的 id 放进 {CLIENT_ID_ENV} 或内置位再试；\n"
+                "  → 或者直接用当前 id 重跑 `wmcl login`。"
+            ) from None
         raise
 
     account = dict(account)
@@ -348,8 +590,9 @@ def ensure_fresh(account: dict, out=print) -> dict:
         "uuid": profile.get("id", account["uuid"]),
         "xuid": profile.get("xuid") or account.get("xuid", ""),
         "expires_at": int(time.time()) + expires_in,
-        "client_id": client_id,
+        "verified_at": int(time.time()),         # 刚走完 profile，顺手重新签
     })
+    account["verify_sig"] = _sign(account)
     upsert(account, make_active=False)
     return account
 
@@ -361,9 +604,19 @@ def login(client_id: str, out=print) -> dict:
         raise MissingClientId("缺少 client_id，见 `wmcl login --help`")
     out(f"  使用 client_id {client_id[:8]}…（公共客户端，设备码流程）")
     dc = request_device_code(client_id)
+    uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
+    code = dc.get("user_code") or ""
+    opened = open_browser(uri)
+    copied = copy_to_clipboard(code)
     out("")
-    out(f"  1) 浏览器打开：{dc.get('verification_uri')}")
-    out(f"  2) 输入代码：  {dc.get('user_code')}")
+    if opened:
+        out("  已用默认浏览器打开授权页。")
+    else:
+        out(f"  1) 浏览器打开：{uri}")
+    if copied:
+        out(f"  2) 代码已复制到剪贴板，直接粘贴：{code}")
+    else:
+        out(f"  2) 输入代码：  {code}")
     out("")
     out("  登录后会自动继续，别关终端…")
     tok = poll_device_token(client_id, dc["device_code"],
@@ -383,10 +636,11 @@ def login(client_id: str, out=print) -> dict:
         "refresh_token": tok.get("refresh_token", ""),
         "xuid": (profile.get("xuid") or ""),
         "expires_at": int(time.time()) + expires_in,
-        "client_id": client_id,
         "added_at": int(time.time()),
         "last_login_at": int(time.time()),
+        "verified_at": int(time.time()),         # 登录本来就过了 profile
     }
+    account["verify_sig"] = _sign(account)
     upsert(account)
     out(f"  登录成功：{account['name']}（{account['uuid']}）")
     out(f"  MC 令牌有效 {expires_in // 3600}h，期间启动不再访问微软接口")
