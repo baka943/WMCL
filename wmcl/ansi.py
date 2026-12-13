@@ -324,11 +324,17 @@ class Term:
         self._alt = True
         flush()
 
-    def leave(self) -> None:
+    def leave(self, clear: bool = False) -> None:
+        """退出 TUI。clear=True 时顺手擦掉主屏（游戏日志不会糊在提示符上面）。
+
+        只发 2J 不发 3J：可视区擦干净，往上滚仍能翻到子进程的原日志。
+        """
         write("\x1b[?25h")
         if self._alt:
             write("\x1b[?1049l")
             self._alt = False
+        if clear:
+            write("\x1b[2J\x1b[H")
         flush()
         if self._orig is not None:
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self._orig)

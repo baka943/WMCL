@@ -55,6 +55,13 @@ def tf(text: str, **kw) -> str:
 EN: dict[str, str] = {
     # ---- 框架 / 全局
     "用户": "Users",
+    "全局配置": "Globals",
+    "实例信息": "Instance",
+    "模组信息": "Mods",
+    "最近": "Last",
+    "没有模组": "no mods",
+    "M 打开目录": "M opens folder",
+    "启用 {n}/{total}": "{n}/{total} on",
     # ---- vim 键位 / 模组界面
     "模组 · {name}": "Mods · {name}",
     "模组": "Mods",
@@ -155,6 +162,7 @@ EN: dict[str, str] = {
     # ---- 输入 / 通用对话框
     " ↑↓/jk 滚动  PgUp/PgDn 翻页  q 返回": " ↑↓/jk scroll  PgUp/PgDn page  q back",
     "退出码 {rc}，按 q 回到界面…": "exit {rc}, press q to return…",
+    "游戏退出（码 {rc}）": "game exited ({rc})",
 
     # ---- 动作
     "没有可启动的实例": "Nothing to launch",

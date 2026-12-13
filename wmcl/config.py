@@ -121,13 +121,15 @@ DEFAULTS = {
     # 账号「已验证」的有效窗口（秒）：窗口内启动不再问 /minecraft/profile。
     # 0 = 每次启动都验；调大省一次请求，但手改的账号在窗口内仍可能被当成已验。
     "verify_window": 43200,
+    # 退出界面时清屏：游戏日志不会留在提示符上方。想看日志就改 false。
+    "clear_on_exit": True,
 }
 
 # 首次运行时写进 settings.json 的键：只放用户真正会调的东西。
 # 身份一律来自 accounts.json 里的微软登录结果，settings 里不存任何用户名/令牌。
 SETTINGS_KEYS = ("source", "java_path", "memory_min", "memory_max",
                  "width", "height", "jvm_args", "env", "lang", "theme", "columns",
-                 "verify_window")
+                 "verify_window", "clear_on_exit")
 
 
 def ensure_settings() -> Path | None:

@@ -151,6 +151,21 @@ def _rel_time(seconds: float) -> str:
     return i18n.tf("{n} 天前", n=seconds // 86400)
 
 
+def _rel_short(seconds: float) -> str:
+    """同一套时间的紧凑写法：36s / 12m / 3h / 2d。
+
+    左栏「最近」那行只剩十来个字符，全称写不下。
+    """
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
 @dataclass(slots=True)
 class _InstanceView:
     """右栏要展示的实例状态：一次读盘算好，六段共用。
@@ -271,6 +286,9 @@ class TUI:
         self._jmaj: dict[str, int] = {}      # java 路径 → major，省得每帧跑 -version
         self.stack: list[str] = ["main"]      # 视图栈，h 逐级回退
         self.mods: list[dict] = []
+        # 右栏模组框用的缓存（与模组视图的 self.mods 分开，别互相踩）
+        self._mods_key = None
+        self._mods_cache: list[dict] = []
         self.mods_dir: Path = Paths.instances
         self.mod_sel = 0
         self.mod_offset = 0
@@ -739,18 +757,31 @@ class TUI:
         scr.put(1, 0, " WMCL ", TITLE)
         self._draw_clock()
 
-        if pos["left"]:
-            self._box(pos["x_l"], pos["y"], pos["w_l"], pos["hb"], i18n.t("用户"))
-        count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
-        self._box(pos["x_m"], pos["y"], pos["w_m"], pos["hb"], i18n.t("实例"), count)
-        if pos["right"]:
-            self._box(pos["x_r"], pos["y"], pos["w_r"], pos["hb"], i18n.t("配置"))
+        hb = pos["hb"]
+        # 左栏切两段：上面「用户」放得下头像和账号两行，下面「全局配置」接着铺；
+        # 屏太矮就退回一整框，宁可少一个框也不把内容挤成两层边框。
+        lu = 10 if hb - 10 >= 5 else hb
+        # 右栏切两段：实例信息按内容给够，剩下的留给模组清单（至少 6 行才值得开）
+        ri = min(21, hb - 7) if hb - 7 >= 7 else hb
 
         if pos["left"]:
-            self._draw_left(pos)
+            self._box(pos["x_l"], pos["y"], pos["w_l"], lu, i18n.t("用户"))
+            if hb - lu >= 5:
+                self._box(pos["x_l"], pos["y"] + lu, pos["w_l"], hb - lu,
+                          i18n.t("全局配置"))
+        count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
+        self._box(pos["x_m"], pos["y"], pos["w_m"], hb, i18n.t("实例"), count)
+        if pos["right"]:
+            self._box(pos["x_r"], pos["y"], pos["w_r"], ri, i18n.t("实例信息"))
+            if hb - ri >= 5:
+                self._box(pos["x_r"], pos["y"] + ri, pos["w_r"], hb - ri,
+                          i18n.t("模组信息"), self._mods_count(self.current()))
+
+        if pos["left"]:
+            self._draw_left(pos, lu, hb - lu)
         self._draw_mid(pos)
         if pos["right"]:
-            self._draw_right(pos)
+            self._draw_right(pos, ri, hb - ri)
 
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
@@ -759,15 +790,20 @@ class TUI:
             hint = full if dwidth(" " + full) <= w else i18n.t(HINT_NARROW)
             scr.put(1, h - 1, fit(" " + hint, w - 1), MUTED)
 
-    # ---- 左栏：头像在上，账号信息在下，再往下是全局设置
-    def _draw_left(self, pos: dict) -> None:
+    # ---- 左栏：上框「用户」（头像 + 账号），下框「全局配置」
+    def _draw_left(self, pos: dict, lu: int, gh: int) -> None:
         x, w = pos["x_l"] + 2, pos["w_l"] - 4
         if w <= 0:
             return
-        rows = _Rows(self, x, pos["body_y"], w, pos["body_y"] + pos["body_h"] - 1)
+        rows = _Rows(self, x, pos["y"] + 1, w, pos["y"] + lu - 2)
         self._left_account(rows)
-        self._left_settings(rows)
-        self._left_last_run(rows)
+        if gh < 5:                       # 没拆开时，全局配置接着往下写
+            self._left_settings(rows)
+            self._left_last_run(rows)
+            return
+        down = _Rows(self, x, pos["y"] + lu + 1, w, pos["y"] + lu + gh - 2)
+        self._left_settings(down)
+        self._left_last_run(down)
 
     def _left_account(self, rows: _Rows) -> None:
         """头像 8 列 × 4 行占满最上面四行，账号信息一律排在它下面。"""
@@ -804,8 +840,7 @@ class TUI:
                        h=rem // 3600, m=(rem % 3600) // 60), OK
 
     def _left_settings(self, rows: _Rows) -> None:
-        """全局设置八行：源 / 主题 / 布局 / Java / 内存 / JVM / env / 窗口。"""
-        rows.section(i18n.t("全局设置"))
+        """全局配置七行：源 / 主题 / 布局 / Java / 内存 / JVM / env / 窗口。"""
         kw = max(5, max(dwidth(i18n.t(k)) for k in
                         ("源", "主题", "Java", "内存", "JVM", "env", "窗口")) + 1)
 
@@ -839,19 +874,18 @@ class TUI:
         rows.kv(i18n.t("窗口"),
                 f"{self.settings.get('width') or 848}×{self.settings.get('height') or 480}",
                 MUTED, key_w=kw)
-        rows.skip(1)
 
     def _left_last_run(self, rows: _Rows) -> None:
-        """最近一次启动：实例名 + 相对时间，没有就直说。"""
-        if rows.y >= rows.max_y:          # 到底了就别硬塞小节标题
-            return
-        rows.section(i18n.t("最近启动"))
+        """最近一次启动压成一行：`最近 生存服 · 3 分钟前`。
+
+        拆成两框后这一栏只剩十来行，原来的两行版本放不下了。
+        """
         hit = self._last_log()
         if not hit:
-            rows.line(i18n.t("还没有启动记录"), MUTED, indent="")
+            rows.kv(i18n.t("最近"), i18n.t("还没有启动记录"), MUTED, key_w=5)
             return
-        rows.line(hit[0], 0, indent="")
-        rows.line(_rel_time(hit[1]), MUTED, indent="")
+        rows.kv(i18n.t("最近"), f"{clip(hit[0], 9)} {_rel_short(hit[1])}",
+                MUTED, key_w=5)
 
     def _last_log(self) -> tuple[str, float] | None:
         best: tuple[str, float] | None = None
@@ -898,14 +932,14 @@ class TUI:
                 text = label
             scr.put(x, y, fit(text, w), REVERSE if selected else 0)
 
-    # ---- 右栏：选中实例的配置（含 JVM 参数预览）
-    def _draw_right(self, pos: dict) -> None:
+    # ---- 右栏：上框「实例信息」，下框「模组信息」
+    def _draw_right(self, pos: dict, ri: int, mh: int) -> None:
         scr = self.scr
         x, w = pos["x_r"] + 2, pos["w_r"] - 4
         if w <= 0:
             return
-        y = pos["body_y"]
-        max_y = pos["body_y"] + pos["body_h"] - 1
+        y = pos["y"] + 1
+        max_y = pos["y"] + ri - 2
         row = self.current()
         if not row:
             scr.put(x, y, clip(i18n.t("还没有实例"), w), MUTED)
@@ -917,6 +951,50 @@ class TUI:
             self._right_body(x, y, w, max_y, row)
         except Exception as exc:                  # 配置读坏了也要说话，不能留一块空白
             scr.put(x, y, clip(i18n.tf("读配置出错：{err}", err=f"{type(exc).__name__}: {exc}"), w), ERR)
+        if mh >= 5:
+            try:
+                self._draw_mods_panel(x, pos["y"] + ri + 1, w,
+                                      pos["y"] + ri + mh - 2, row)
+            except OSError as exc:
+                scr.put(x, pos["y"] + ri + 1, clip(str(exc), w), ERR)
+
+    # ---- 右栏下框：模组清单
+    def _panel_mods(self, row: dict | None) -> list[dict]:
+        """选中实例 mods/ 的清单，按目录 mtime 缓存——每帧扫一次 iterdir 没必要。"""
+        if not row:
+            return []
+        d = self.instance_dir(row) / "mods"
+        try:
+            key = (str(d), d.stat().st_mtime_ns)
+        except OSError:
+            self._mods_key, self._mods_cache = None, []
+            return []
+        if key != self._mods_key:
+            self._mods_key = key
+            self._mods_cache = self._scan_mods(d)
+        return self._mods_cache
+
+    def _mods_count(self, row: dict | None) -> str:
+        mods = self._panel_mods(row)
+        if not mods:
+            return ""
+        return f"{sum(1 for m in mods if m['enabled'])}/{len(mods)}"
+
+    def _draw_mods_panel(self, x: int, y: int, w: int, max_y: int, row: dict) -> None:
+        """模组框：启用数 + 清单，禁用的一律打 ×。"""
+        scr = self.scr
+        mods = self._panel_mods(row)
+        if not mods:
+            scr.put(x, y, clip(i18n.t("没有模组"), w), MUTED)
+            if y + 1 <= max_y:
+                scr.put(x, y + 1, clip(i18n.t("M 打开目录"), w), MUTED)
+            return
+        on = sum(1 for m in mods if m["enabled"])
+        scr.put(x, y, clip(i18n.tf("启用 {n}/{total}", n=on, total=len(mods)), w), MUTED)
+        for i, m in enumerate(mods[:max(0, max_y - y)]):
+            mark = "· " if m["enabled"] else "× "
+            style = 0 if m["enabled"] else MUTED
+            scr.put(x, y + 1 + i, clip(mark + m["name"], w), style)
 
     def _right_body(self, x: int, y: int, w: int, max_y: int, row: dict) -> None:
         """右栏正文：基本信息 → JVM → env → 内容 → 目录 → 日志尾巴。
@@ -1016,21 +1094,25 @@ class TUI:
             rows.line(i18n.t("（没有额外参数）"), MUTED)
 
     def _right_env(self, rows: _Rows, info: _InstanceView) -> None:
-        """环境变量最多三行，一条都没有就说明跟全局走。"""
-        rows.blank()
-        rows.section("env")
-        items = [f"{k}={v}" for k, v in info.env.items()] or [i18n.t("（空，跟全局）")]
-        for part in _pack(items, max(1, rows.w - 1))[:3]:
-            rows.line(part, 0 if info.env else MUTED)
+        """环境变量压成一行：只有一条就原样写，多了只报个数。
+
+        拆出「模组信息」框以后实例信息只剩十几行，占三行的 env 会把
+        目录和时间挤没，只留一个挂在框底的「env」标题更难看。
+        """
+        items = [f"{k}={v}" for k, v in info.env.items()]
+        if not items:
+            rows.line("env  空（跟全局）", MUTED)
+        elif len(items) == 1:
+            rows.line(f"env  {items[0]}", 0)
+        else:
+            rows.line(i18n.tf("env  {n} 项", n=len(items)), 0)
 
     def _right_content(self, rows: _Rows, info: _InstanceView) -> None:
-        """存档 / 模组 / 资源包数量，再看一眼日志多久没动过。"""
-        rows.blank()
-        rows.section(i18n.t("内容"))
-        rows.line(self._count_line(info.game), 0)
+        """存档 / 模组 / 资源包数量 + 日志多久没动，压成一行（拆框后没整段给它）。"""
         when = (_rel_time(time.time() - info.log.stat().st_mtime)
                 if info.log.exists() else i18n.t("无"))
-        rows.line(i18n.tf("日志 {when}", when=when), MUTED)
+        rows.line(f"{self._count_line(info.game)} · {i18n.tf('日志 {when}', when=when)}",
+                  MUTED)
 
     def _count_line(self, game: Path) -> str:
         """「存档3 模组12 包2」；目录不存在或读不动就记 0。"""
@@ -1046,6 +1128,8 @@ class TUI:
 
     def _right_dir(self, rows: _Rows, info: _InstanceView) -> None:
         """实例目录：把家目录缩成 ~，一行放不下就只留末两段。"""
+        if rows.max_y - rows.y < 2:       # 只剩最后一行就别挂个光秃秃的标题
+            return
         rows.blank()
         rows.section(i18n.t("目录"))
         rel = str(info.game).replace(str(Path.home()), "~")
@@ -1057,7 +1141,7 @@ class TUI:
     def _right_log(self, rows: _Rows, info: _InstanceView) -> None:
         """剩余空间拿最近日志填，别让下半截空着。"""
         tail = self._log_tail(info.log, 6)
-        if not tail:
+        if not tail or rows.max_y - rows.y < 3:   # 放不下就整段不画
             return
         rows.blank()
         rows.section(i18n.t("最近日志"))
@@ -1239,6 +1323,9 @@ class TUI:
             old = termios.tcgetattr(fd)
             try:
                 tty.setcbreak(fd)              # 单字符、不回显
+                # 先倒掉启动阶段攒下的输入（启动时敲过的回车、Java 留下的字节），
+                # 否则 os.read 立刻返回，"等 q"其实一秒都没等。
+                termios.tcflush(fd, termios.TCIFLUSH)
                 while True:
                     ch = os.read(fd, 1)
                     # q 是主路径；顺带接受回车 / ESC / Ctrl-C / Ctrl-D，
@@ -1271,8 +1358,11 @@ class TUI:
         # 没有已验证所有权的账号就别调起子进程了，省得挂起终端再报错。
         if auth.active_account() is None:
             return self.toast(i18n.t("需要登录后才能启动") + " · L")
-        self.external(["launch", row["dir"]], i18n.tf("启动 {name}", name=row["dir"]))
+        rc = self.external(["launch", row["dir"]], i18n.tf("启动 {name}", name=row["dir"]))
         self.refresh()
+        # 屏幕已经擦干净了，异常退出码得单独说一声，别静默
+        if rc:
+            self.toast(i18n.tf("游戏退出（码 {rc}）", rc=rc))
 
     def pick(self, title: str, items: list, note: str = "", start: int = 0) -> str | None:
         """全屏列表选择：输字过滤、↑↓ 选、⏎ 返回，Esc 取消。
@@ -1693,6 +1783,7 @@ class TUI:
     # ------------------------------------------------------------ 主循环
     def run(self) -> int:
         self.term.enter()
+        clean = False
         try:
             while True:
                 self.scr.resize()
@@ -1701,9 +1792,12 @@ class TUI:
                 self.scr.flush()
                 key = self.term.key(0.5)
                 if key is not None and not self._on_key(key):
+                    clean = True
                     return 0
         finally:
-            self.term.leave()
+            # 正常退出清屏；异常退出把 traceback 留在屏幕上，别擦掉
+            self.term.leave(
+                clear=clean and bool(config.load_settings().get("clear_on_exit", True)))
 
     def _on_key(self, key: str) -> bool:
         """处理一个按键，返回 False 表示退出程序。"""
