@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""界面文案：只有英文。
+
+以前这里是 ZH / EN 两张表加运行时语言检测（LANG、settings.json 的 lang），
+删掉了：界面不再有第二种语言。保留 key 表只是为了让文案集中在一处、
+改一句话不用全仓库搜字符串，也方便布局按最长文案估算宽度。
+
+全英文还带来一个好处：UI 文案都是半角，宽度可数，`fit`/`clip` 只用来
+处理用户数据（实例名可能是中文）。
+"""
+from __future__ import annotations
+
+
+T: dict[str, str] = {
+    # ---- acct
+    "acct.expired": "renew",
+    "acct.genuine": "Genuine",
+    "acct.genuine_ttl": "Genuine ✓ {h}h{m}m",
+    "acct.hint_login": "(no accounts, press L)",
+    "acct.none": "Not signed in",
+    "acct.reverify_v": "Re-verify · V",
+    "acct.unverified": "Unverified",
+    "acct.unverified_v": "Unverified · V",
+    # ---- act
+    "act.account": "Accounts",
+    "act.back": "back",
+    "act.config": "Config",
+    "act.copy": "copy",
+    "act.crash": "Crash summary: {name}",
+    "act.delete": "del",
+    "act.dir": "Folder",
+    "act.doctor": "Doctor",
+    "act.edit": "Edit {name}",
+    "act.edit_settings": "Edit global settings.json",
+    "act.globals": "globals",
+    "act.launch": "Launch {name}",
+    "act.launch_short": "launch",
+    "act.login": "Sign in with Microsoft",
+    "act.login_short": "login",
+    "act.mods": "Mods",
+    "act.new": "new",
+    "act.quit": "quit",
+    "act.rename": "rename",
+    "act.select": "select",
+    "act.toggle": "on/off",
+    # ---- confirm
+    "confirm.copy_big": "{gb:.1f} GB, copying the whole folder is slow. Continue?",
+    "confirm.delete": "Delete \"{name}\"? {mb:.1f} MB, saves included",
+    # ---- count
+    "count.items": "{n} items",
+    # ---- err
+    "err.copy": "Copy failed: {err}",
+    "err.delete": "Delete failed: {err}",
+    "err.dir_missing": "No such dir: {path}",
+    "err.install": "Install failed (exit code {rc})",
+    "err.login_first": "sign in first",
+    "err.login_to_launch": "Sign in with a Microsoft account first",
+    "err.min_size": "needs {w}×{h}, press q to quit",
+    "err.need_tty_hint": "non-interactive: wmcl list / wmcl launch <instance> / wmcl instance list",
+    "err.no_fm": "File manager not found: {cmd}",
+    "err.no_instance": "Nothing to launch",
+    "err.no_manifest": "Can't fetch the version list (offline?) — type the id",
+    "err.not_exist": "missing: {p}",
+    "err.not_tty": "wmcl's TUI needs a real terminal (stdout is not a tty)",
+    "err.nothing_to_copy": "Nothing to copy",
+    "err.nothing_to_delete": "Nothing to delete",
+    "err.nothing_to_edit": "Nothing to edit",
+    "err.nothing_to_rename": "Nothing to rename",
+    "err.open": "Open failed: {err}",
+    "err.read_cfg": "Config error: {err}",
+    "err.read_instance": "Failed to read instances: {err}",
+    "err.rename": "Rename failed: {err}",
+    "err.theme": "Theme load failed: {err}",
+    "err.too_small": "Window too small: {w}×{h}",
+    "err.ver_dir": "Version folder missing; edit instance.json's version — wmcl list shows what's installed",
+    # ---- hint
+    "hint.auto_instance": "it creates the instance for you",
+    "hint.enter_latest": "Enter = {latest}",
+    "hint.loader_mods": "Pick Fabric or NeoForge for mods",
+    "hint.log_scroll": " ↑↓/jk scroll  PgUp/PgDn page  q back",
+    "hint.mods_dir": "Press l to open the mods dir",
+    "hint.more_lines": "…{n} more lines",
+    "hint.pick": "↑↓ select  ⏎ ok  Esc cancel",
+    "hint.pick_short": "⏎ ok  Esc cancel",
+    "hint.press_l": "press l to look inside the instance dir",
+    "hint.press_n": "Press N to create one",
+    "hint.set_editor": "Set EDITOR first (e.g. export EDITOR=vim)",
+    "hint.tabs": "1-9 switch · q back",
+    # ---- inst
+    "inst.based_on": "on {ver}",
+    "inst.ver_missing": "Version missing",
+    # ---- java
+    "java.auto_download": "{a} · will fetch JDK {n}",
+    "java.auto_path": "{a} · {p}",
+    "java.auto_runtime": "{a} · runtime/{d}",
+    # ---- key
+    "key.space": "space",
+    # ---- left
+    "left.account_no": "{n} acct · a",
+    "left.last": "Last",
+    "left.login_key": "L sign in",
+    "left.no_record": "No launch history yet",
+    "left.settings": "Globals",
+    "left.user": "Users",
+    # ---- loader
+    "loader.vanilla": "Vanilla (no loader)",
+    # ---- mid
+    "mid.empty": "No instances yet",
+    "mid.empty_hint": "details of the selected instance",
+    "mid.title": "Instances",
+    # ---- mods
+    "mods.count": "{n}/{total} on",
+    "mods.dir_missing": "mods/ not found (created when a mod is installed)",
+    "mods.empty": "No mods in mods/",
+    "mods.none": "no mods",
+    "mods.open_key": "M opens folder",
+    # ---- msg
+    "msg.at_main": "Already at the top level",
+    "msg.copied": "Copied as {name}",
+    "msg.copy_cancel": "Copy cancelled",
+    "msg.copying": "Copying… (saves, mods, logs included)",
+    "msg.delete_cancel": "Delete cancelled",
+    "msg.deleted": "Deleted {name}",
+    "msg.doctor": "Doctor: {name}",
+    "msg.exit_code": "exit {rc}, press q to return…",
+    "msg.fetching_versions": "Fetching version list…",
+    "msg.game_exit": "game exited ({rc})",
+    "msg.installed": "Installed {name}",
+    "msg.installing": "Installing {what}…",
+    "msg.mod_toggled": "{act}: {name}",
+    "msg.mods": "Mods · {name}",
+    "msg.name_same": "Name unchanged",
+    "msg.new_cancel": "Cancelled",
+    "msg.offline": "Offline, using cached token",
+    "msg.read_back": "Reloaded {name}",
+    "msg.refreshed": "Refreshed",
+    "msg.renamed": "Renamed to {name}",
+    "msg.renamed_no_ver": "Renamed to {name}, but its version is missing — press E",
+    "msg.settings_created": "Created settings.json ({path}) — press e to edit",
+    "msg.settings_reloaded": "Settings reloaded",
+    "msg.switched": "Switched to {name} (q back)",
+    "msg.verified": "Verified",
+    "msg.verifying": "Verifying…",
+    # ---- pick
+    "pick.choose_version": "Choose a game version",
+    "pick.filter": "type to filter",
+    "pick.loader_version": "{loader} version",
+    "pick.no_match": "No match — Enter uses \"{q}\"",
+    # ---- prompt
+    "prompt.inst_name": "New name (Enter = default)",
+    "prompt.new_inst": "Instance name (Enter = {name})",
+    "prompt.rename_inst": "New name (Enter = keep)",
+    "prompt.version_id": "Game version id",
+    # ---- right
+    "right.env_count": "env  {n} items",
+    "right.env_empty": "env  empty (inherit)",
+    "right.instance": "Instance",
+    "right.jvm": "JVM args",
+    "right.jvm_empty": "(no extra args)",
+    "right.log": "Recent log",
+    "right.log_when": "log {when}",
+    "right.mods": "Mods",
+    "right.mods_n": "mods {n}",
+    "right.no_log": "No log yet — launch once first",
+    "right.packs": "packs {n}",
+    "right.saves": "saves {n}",
+    # ---- time
+    "time.days_ago": "{n}d ago",
+    "time.hours_ago": "{n}h ago",
+    "time.just_now": "just now",
+    "time.minutes_ago": "{n}m ago",
+    # ---- word
+    "word.account": "Accounts",
+    "word.auto": "Auto",
+    "word.builtin": "Built-in",
+    "word.columns": "Layout",
+    "word.disabled": "off",
+    "word.empty": "empty",
+    "word.enabled": "on",
+    "word.folder": "Folder",
+    "word.loader": "Loader",
+    "word.memory": "Memory",
+    "word.mirror": "mirror",
+    "word.mirror_bmclapi": "BMCLAPI",
+    "word.name": "Name",
+    "word.none": "none",
+    "word.official": "Official",
+    "word.source": "Source",
+    "word.theme": "Theme",
+    "word.type": "Type",
+    "word.unset": "unset",
+    "word.vanilla": "Vanilla",
+    "word.version": "Version",
+    "word.window": "Window",
+}
+
+def t(key: str) -> str:
+    """取文案。key 拼错时原样返回，界面上看不出问题——所以有 test_text 兜底校验。"""
+    return T.get(key, key)
+
+
+def tf(key: str, **kw) -> str:
+    """带占位符的文案：tf("msg.installed", name="x")。缺参不抛，原样返回。"""
+    try:
+        return T.get(key, key).format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return T.get(key, key)

@@ -10,7 +10,7 @@
 
 左栏上下排：头像在上（8 列 × 4 行，半块字符上下双色），账号信息在下。
 正版账号取玩家皮肤正脸；离线账号用固定的紫黑棋盘格，不联网。
-中英双语：字面量走 i18n.t()，settings.json 的 lang = auto/zh/en。
+文案只有英文，集中在 text.py；界面不提供语言切换。
 
 长任务（安装 / 启动 / 体检 / 改配置）把终端交还给子进程，编辑器退出后
 直接回到界面；启动这类长任务退出后按一个 q 回来。
@@ -39,7 +39,7 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, auth, config, crash as crash_mod, i18n, instance as instance_cfg, java as java_mod, skin
+from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg, java as java_mod, skin, text
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
                    LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
                    Screen, Term, clip, crop_around, dwidth, fit, rgb, tail_fit, wrap)
@@ -63,10 +63,41 @@ def _resync_styles() -> None:
     for name in ("TITLE", "OK", "WARN", "ERR", "MUTED", "LABEL"):
         g[name] = getattr(ansi, name)
 
-HINT_FULL = ("↑↓ 选择  ⏎ 启动  l 目录  m 模组  N 新建  C 复制  D 删除  r 改名  "
-             "e 全局  E 配置  a 账号  L 登录  q 退出")
-HINT_MODS = "j/k 选择  空格 启用/禁用  l 目录  h 返回  q 退出"
-HINT_NARROW = "↑↓ 选择  ⏎ 启动  l 目录  m 模组  N 新建  q 退出"
+# 底栏快捷键：一段一个（键, 说明），键名用标题色高亮、说明灰字，跟 btop 一样。
+# 顺序就是优先级——装不下时从尾巴上砍，窄屏不会只剩半截读不懂的词。
+HINTS_MAIN = (
+    ("↑↓", "act.select"), ("⏎", "act.launch_short"), ("q", "act.quit"), ("N", "act.new"),
+    ("l", "act.dir"), ("m", "act.mods"), ("r", "act.rename"), ("D", "act.delete"),
+    ("C", "act.copy"), ("e", "act.globals"), ("E", "act.config"),
+    ("a", "act.account"), ("L", "act.login_short"),
+)
+def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, str]]:
+    """把 (键, 说明) 组裁到 width 列：从前往后放，放不下就停。
+
+    纯数据，不碰屏幕——底栏、框边、弹窗底边共用一份规则。
+    文案已经全是英文，len() 就是列宽，不用 dwidth。
+    """
+    runs: list[tuple[str, str]] = []
+    used = 0
+    for key, desc in items:
+        k, d = text.t(key), text.t(desc)
+        seg = len(k) + 1 + len(d)
+        if used + seg > width:
+            break
+        runs.append((k, d))
+        used += seg + sep
+    return runs
+
+
+def hint_width(runs, sep: int = 2) -> int:
+    """这一组快捷键占多少列（不含两侧留白，可直接喂给 _box 定位）。"""
+    return sum(len(k) + 1 + len(d) for k, d in runs) + sep * max(0, len(runs) - 1)
+
+
+HINTS_MODS = (
+    ("j/k", "act.select"), ("key.space", "act.toggle"),
+    ("l", "act.dir"), ("h", "act.back"), ("q", "act.quit"),
+)
 
 
 def _pack(args: list[str], width: int) -> list[str]:
@@ -143,12 +174,12 @@ def _wrap(text: str, width: int) -> list[str]:
 def _rel_time(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 60:
-        return i18n.t("刚刚")
+        return text.t("time.just_now")
     if seconds < 3600:
-        return i18n.tf("{n} 分钟前", n=seconds // 60)
+        return text.tf("time.minutes_ago", n=seconds // 60)
     if seconds < 86400:
-        return i18n.tf("{n} 小时前", n=seconds // 3600)
-    return i18n.tf("{n} 天前", n=seconds // 86400)
+        return text.tf("time.hours_ago", n=seconds // 3600)
+    return text.tf("time.days_ago", n=seconds // 86400)
 
 
 def _rel_short(seconds: float) -> str:
@@ -192,7 +223,7 @@ class _InstanceView:
 
 # 新建实例时的加载器选项：显示名 → CLI 子命令里的种类
 _LOADERS = (
-    ("原版（不装加载器）", "vanilla"),
+    ("loader.vanilla", "vanilla"),
     ("Fabric", "fabric"),
     ("NeoForge", "neoforge"),
 )
@@ -277,8 +308,7 @@ class TUI:
         self.instances: list[dict] = []
         self.meta = Meta(Downloader())
         self.settings = config.load_settings()
-        i18n.set_lang(self.settings.get("lang"))
-        self._theme = {"kind": "builtin", "name": "内置", "error": None}
+        self._theme = {"kind": "builtin", "name": text.t("word.builtin"), "error": None}
         self._theme_err = None
         self._avatar_key: str | None = None
         self._avatar_px: list | None = None
@@ -295,7 +325,7 @@ class TUI:
         self.refresh()
         self._warm_manifest()
         if os.environ.get("WMCL_FIRST_RUN"):
-            self.toast(i18n.tf("已创建全局设置 {path}（按 e 直接改）", path=Paths.settings))
+            self.toast(text.tf("msg.settings_created", path=Paths.settings))
 
     # ------------------------------------------------------------ 数据
     def refresh(self) -> None:
@@ -303,9 +333,8 @@ class TUI:
             self.instances = instance_cfg.list_all()
         except Exception as exc:                  # 读盘失败不该让界面崩
             self.instances = []
-            self.toast(i18n.tf("读取实例失败：{err}", err=exc))
+            self.toast(text.tf("err.read_instance", err=exc))
         self.settings = config.load_settings()
-        i18n.set_lang(self.settings.get("lang"))   # 按 e 改了语言，回来就是新语言
         self._apply_theme()                        # 换了 theme / noctalia 重新渲染过，跟着变
         self.sel = max(0, min(self.sel, len(self.instances) - 1))
         self._jmaj.clear()                        # PATH/JAVA_HOME 可能换了，重探
@@ -318,7 +347,7 @@ class TUI:
         err = self._theme.get("error")
         if err and err != self._theme_err:
             self._theme_err = err
-            self.toast(i18n.tf("主题读取失败：{err}", err=err))
+            self.toast(text.tf("err.theme", err=err))
         elif not err:
             self._theme_err = None
 
@@ -406,29 +435,29 @@ class TUI:
     def _java_hint(self, cfg: dict, need: int) -> tuple[str, int]:
         """右栏 Java 行：别只写「自动」，说清楚最终会用哪个。"""
         raw = str(cfg.get("java_path") or "").strip()
-        auto = i18n.t("自动")
+        auto = text.t("word.auto")
         if raw:
             p = java_mod.user_java_path(raw)
             if not p.exists():
-                return i18n.tf("不存在：{p}", p=p), WARN
+                return text.tf("err.not_exist", p=p), WARN
             return str(p), 0
         pool = java_mod._pool_candidates(need or None)
         if pool:
             tag = pool[0].parent.parent.name          # runtime/jdk-25
-            return i18n.tf("{a} · runtime/{d}", a=auto, d=tag), 0
+            return text.tf("java.auto_runtime", a=auto, d=tag), 0
         for cand in java_mod._system_candidates():
             mj = self._major_of(cand)
             if not need or (mj and mj >= need):
-                return i18n.tf("{a} · {p}", a=auto, p=str(cand)), 0
+                return text.tf("java.auto_path", a=auto, p=str(cand)), 0
         if need:
-            return i18n.tf("{a} · 将下载 JDK {n}", a=auto, n=need), WARN
+            return text.tf("java.auto_download", a=auto, n=need), WARN
         return auto, 0
 
     # ------------------------------------------------------------ 模组
     def enter_mods(self) -> None:
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有可启动的实例"))
+            return self.toast(text.t("err.no_instance"))
         self.mods_dir = self.instance_dir(row) / "mods"
         self.mods = self._scan_mods(self.mods_dir)
         self.mod_sel = self.mod_offset = 0
@@ -460,18 +489,18 @@ class TUI:
 
     def act_mod_toggle(self) -> None:
         if not self.mods:
-            return self.toast(i18n.t("mods 目录里没有模组"))
+            return self.toast(text.t("mods.empty"))
         m = self.mods[self.mod_sel]
         new_name = m["name"] + ".disabled" if m["enabled"] else m["name"]
         try:
             m["path"].rename(m["path"].with_name(new_name))
         except OSError as exc:
-            return self.toast(i18n.tf("改名失败：{err}", err=exc))
+            return self.toast(text.tf("err.rename", err=exc))
         keep = self.mod_sel
         self.mods = self._scan_mods(self.mods_dir)
         self.mod_sel = max(0, min(keep, len(self.mods) - 1))
-        act = i18n.t("禁用") if m["enabled"] else i18n.t("启用")
-        self.toast(i18n.tf("已{act}：{name}", act=act, name=m["name"]))
+        act = text.t("word.disabled") if m["enabled"] else text.t("word.enabled")
+        self.toast(text.tf("msg.mod_toggled", act=act, name=m["name"]))
 
     # 这些是占满终端的 TUI 文件管理器：要挂起界面，等它退出来再回来。
     TUI_FMS = ("yazi", "ranger", "lf", "mc", "nnn", "vifm")
@@ -493,7 +522,7 @@ class TUI:
                 subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
             except Exception as exc:
-                self.toast(i18n.tf("打开失败：{err}", err=exc))
+                self.toast(text.tf("err.open", err=exc))
             return
         self.term.suspend()
         try:
@@ -502,7 +531,7 @@ class TUI:
             pass
         except Exception as exc:
             self.term.resume()
-            return self.toast(i18n.tf("打开失败：{err}", err=exc))
+            return self.toast(text.tf("err.open", err=exc))
         self.term.resume()
         self.scr.resize()
         self.scr.invalidate()
@@ -510,7 +539,7 @@ class TUI:
     def open_dir(self, path: Path) -> None:
         """打开目录：$FILE_MANAGER → yazi/ranger/lf/mc/nnn/vifm → xdg-open。"""
         if not path.is_dir():
-            return self.toast(i18n.tf("目录不存在：{path}", path=path))
+            return self.toast(text.tf("err.dir_missing", path=path))
         custom = self._file_manager()
         if custom:
             argv = [a.replace("{dir}", str(path)) for a in custom]
@@ -519,7 +548,7 @@ class TUI:
             exe = argv[0]
             found = shutil.which(exe) or (exe if os.access(exe, os.X_OK) else None)
             if not found:
-                return self.toast(i18n.tf("找不到文件管理器：{cmd}", cmd=exe))
+                return self.toast(text.tf("err.no_fm", cmd=exe))
             argv[0] = found
             # 自己显式指定的命令一律按「挂起界面、等它退出」处理：
             # 你想看完再回来，而不是像 xdg-open 那样甩个窗口就走。
@@ -546,7 +575,7 @@ class TUI:
         pos = self.layout()
         row = self.current() or {}
         self._box(0, pos["y"], w, pos["hb"],
-                  i18n.tf("模组 · {name}", name=str(row.get("dir", ""))),
+                  text.tf("msg.mods", name=str(row.get("dir", ""))),
                   str(len(self.mods)))
         x, iw = 2, w - 4
         body_y, body_h = pos["body_y"], pos["body_h"]
@@ -554,13 +583,13 @@ class TUI:
             return
         if not self.mods:
             if self.mods_dir.is_dir():
-                scr.put(x, body_y, clip(i18n.t("mods 目录里没有模组"), iw), MUTED)
+                scr.put(x, body_y, clip(text.t("mods.empty"), iw), MUTED)
                 if body_h > 1:
-                    scr.put(x, body_y + 1, clip(i18n.t("按 l 打开 mods 目录"), iw), MUTED)
+                    scr.put(x, body_y + 1, clip(text.t("hint.mods_dir"), iw), MUTED)
             else:
-                scr.put(x, body_y, clip(i18n.t("mods 目录不存在（装了模组自动创建）"), iw), MUTED)
+                scr.put(x, body_y, clip(text.t("mods.dir_missing"), iw), MUTED)
                 if body_h > 1:
-                    scr.put(x, body_y + 1, clip(i18n.t("先按 l 进实例目录看看"), iw), MUTED)
+                    scr.put(x, body_y + 1, clip(text.t("hint.press_l"), iw), MUTED)
         else:
             total = len(self.mods)
             if self.mod_sel < self.mod_offset:
@@ -572,7 +601,7 @@ class TUI:
                 m = self.mods[i]
                 y = body_y + (i - self.mod_offset)
                 sel = i == self.mod_sel
-                state = i18n.t("启用") if m["enabled"] else i18n.t("禁用")
+                state = text.t("word.enabled") if m["enabled"] else text.t("word.disabled")
                 tail = f"{state} {self._size(m['size'])}"
                 head = ("▸ " if sel else "  ") + m["name"]
                 pad = max(1, iw - dwidth(head) - dwidth(tail) - 1)
@@ -580,7 +609,7 @@ class TUI:
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
-            scr.put(1, h - 1, fit(" " + i18n.t(HINT_MODS), w - 1), MUTED)
+            self.hints(h - 1, w - 1, HINTS_MODS)
 
     # ------------------------------------------------------------ 皮肤头像
     def _ensure_avatar(self) -> list:
@@ -667,6 +696,23 @@ class TUI:
         return pos
 
     # ------------------------------------------------------------ 绘制原语
+    def hints(self, y: int, w: int, items) -> None:
+        """底栏快捷键。裁剪逻辑在模块级 hint_runs()，这里只管摆到第 y 行。"""
+        self.draw_hint_runs(1, y, hint_runs(items, w))
+
+    def draw_hint_runs(self, x: int, y: int, runs, sep: int = 2) -> int:
+        """把一组已裁剪的快捷键画在 (x, y)，返回下一个空列。
+
+        留给边框用：`_box` 的顶边右端、底边中段都能直接调这个函数，
+        宽度先算好给 hint_width()，不用再写一遍定位算术。
+        """
+        scr = self.scr
+        for k, d in runs:
+            scr.put(x, y, k, TITLE)
+            scr.put(x + len(k) + 1, y, d, MUTED)
+            x += len(k) + 1 + len(d) + sep
+        return x
+
     def _box(self, x: int, y: int, w: int, h: int, title: str, extra: str = "") -> None:
         scr = self.scr
         if w < 4 or h < 3:
@@ -742,9 +788,9 @@ class TUI:
         if scr.w < MIN_W or h < MIN_H:          # 按真实列数判断，56 列不该报“太小”
             scr.clear()
             scr.put(1, max(0, h // 2 - 1),
-                    fit(i18n.tf("窗口太小：{w}×{h}", w=scr.w, h=scr.h), max(0, w - 1)), WARN)
+                    fit(text.tf("err.too_small", w=scr.w, h=scr.h), max(0, w - 1)), WARN)
             scr.put(1, h // 2,
-                    fit(i18n.tf("至少 {w}×{h}，按 q 退出", w=MIN_W, h=MIN_H), max(0, w - 1)), MUTED)
+                    fit(text.tf("err.min_size", w=MIN_W, h=MIN_H), max(0, w - 1)), MUTED)
             return
 
         if self.view() != "main":
@@ -765,17 +811,17 @@ class TUI:
         ri = min(21, hb - 7) if hb - 7 >= 7 else hb
 
         if pos["left"]:
-            self._box(pos["x_l"], pos["y"], pos["w_l"], lu, i18n.t("用户"))
+            self._box(pos["x_l"], pos["y"], pos["w_l"], lu, text.t("left.user"))
             if hb - lu >= 5:
                 self._box(pos["x_l"], pos["y"] + lu, pos["w_l"], hb - lu,
-                          i18n.t("全局配置"))
+                          text.t("left.settings"))
         count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
-        self._box(pos["x_m"], pos["y"], pos["w_m"], hb, i18n.t("实例"), count)
+        self._box(pos["x_m"], pos["y"], pos["w_m"], hb, text.t("mid.title"), count)
         if pos["right"]:
-            self._box(pos["x_r"], pos["y"], pos["w_r"], ri, i18n.t("实例信息"))
+            self._box(pos["x_r"], pos["y"], pos["w_r"], ri, text.t("right.instance"))
             if hb - ri >= 5:
                 self._box(pos["x_r"], pos["y"] + ri, pos["w_r"], hb - ri,
-                          i18n.t("模组信息"), self._mods_count(self.current()))
+                          text.t("right.mods"), self._mods_count(self.current()))
 
         if pos["left"]:
             self._draw_left(pos, lu, hb - lu)
@@ -786,9 +832,7 @@ class TUI:
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
-            full = i18n.t(HINT_FULL)
-            hint = full if dwidth(" " + full) <= w else i18n.t(HINT_NARROW)
-            scr.put(1, h - 1, fit(" " + hint, w - 1), MUTED)
+            self.hints(h - 1, w - 1, HINTS_MAIN)
 
     # ---- 左栏：上框「用户」（头像 + 账号），下框「全局配置」
     def _draw_left(self, pos: dict, lu: int, gh: int) -> None:
@@ -810,11 +854,11 @@ class TUI:
         acc = auth.active_account()
         self._draw_avatar(rows.x, rows.y, self._ensure_avatar(), min(8, rows.w))
         rows.skip(4)
-        rows.line(acc["name"] if acc else i18n.t("未登录"),
+        rows.line(acc["name"] if acc else text.t("acct.none"),
                   LABEL if acc else WARN, indent="")
         label, style = self._account_badge(acc, rows.w)
         rows.line(label, style, indent="")
-        rows.line(i18n.tf("{n} 号 · a", n=len(auth.load_store()["accounts"])),
+        rows.line(text.tf("left.account_no", n=len(auth.load_store()["accounts"])),
                   MUTED, indent="")
         rows.skip(1)
 
@@ -825,30 +869,32 @@ class TUI:
         「正版 ✓」，哪怕 expires_at 写着未来。这里是这个洞的界面出口。
         """
         if not acc:
-            return i18n.t("L 登录"), MUTED
+            return text.t("left.login_key"), MUTED
         state = auth.verification(acc)
         if state != "verified":
             if w < 14:
-                return i18n.t("未校验"), WARN
-            return i18n.t("未校验 · 按V" if state == "none" else "需重验 · 按V"), WARN
+                return text.t("acct.unverified"), WARN
+            label = "acct.unverified_v" if state == "none" else "acct.reverify_v"
+            return text.t(label), WARN
         rem = auth.token_remaining(acc)
         if rem <= 0:
-            return i18n.t("需续期"), WARN
+            return text.t("acct.expired"), WARN
         if w < 12:                       # 窄栏塞不下时长，只写「正版」
-            return i18n.t("正版"), OK
-        return i18n.tf("正版 ✓ {h}h{m}m",
+            return text.t("acct.genuine"), OK
+        return text.tf("acct.genuine_ttl",
                        h=rem // 3600, m=(rem % 3600) // 60), OK
 
     def _left_settings(self, rows: _Rows) -> None:
         """全局配置七行：源 / 主题 / 布局 / Java / 内存 / JVM / env / 窗口。"""
-        kw = max(5, max(dwidth(i18n.t(k)) for k in
-                        ("源", "主题", "Java", "内存", "JVM", "env", "窗口")) + 1)
+        kw = max(5, max(dwidth(text.t(k)) for k in
+                        ("word.source", "word.theme", "Java", "word.memory",
+                         "JVM", "env", "word.window")) + 1)
 
         src = self.settings.get("source", "mirror")
-        src_label = i18n.t("镜像 BMCLAPI") if src == "mirror" else i18n.t("官方")
+        src_label = text.t("word.mirror_bmclapi") if src == "mirror" else text.t("word.official")
         if dwidth(src_label) > rows.w - kw:      # 56 列时放不下全称，只留「镜像」
-            src_label = i18n.t("镜像") if src == "mirror" else i18n.t("官方")
-        rows.kv(i18n.t("源"), src_label, key_w=kw)
+            src_label = text.t("word.mirror") if src == "mirror" else text.t("word.official")
+        rows.kv(text.t("word.source"), src_label, key_w=kw)
 
         info = self._theme or {}
         if info.get("kind") == "noctalia":
@@ -856,22 +902,22 @@ class TUI:
         elif info.get("kind") == "file":
             tval = info.get("name") or "palette.json"
         else:
-            tval = i18n.t("内置")
-        rows.kv(i18n.t("主题"), ("! " if info.get("error") else "") + tval,
+            tval = text.t("word.builtin")
+        rows.kv(text.t("word.theme"), ("! " if info.get("error") else "") + tval,
                 WARN if info.get("error") else MUTED, key_w=kw)
 
         col = config.columns(self.settings)
-        rows.kv(i18n.t("布局"), ":".join(f"{v:g}" for v in col), MUTED, key_w=kw)
-        rows.kv("Java", str(self.settings.get("java_path") or i18n.t("自动")), key_w=kw)
-        rows.kv(i18n.t("内存"),
+        rows.kv(text.t("word.columns"), ":".join(f"{v:g}" for v in col), MUTED, key_w=kw)
+        rows.kv("Java", str(self.settings.get("java_path") or text.t("word.auto")), key_w=kw)
+        rows.kv(text.t("word.memory"),
                 f"{self.settings.get('memory_min', 1024) / 1024:.1f}–"
                 f"{self.settings.get('memory_max', 3072) / 1024:.1f}G", key_w=kw)
 
         jvm = self.settings.get("jvm_args") or []
-        rows.kv("JVM", i18n.tf("{n} 项", n=len(jvm)) if jvm else i18n.t("空"), key_w=kw)
+        rows.kv("JVM", text.tf("count.items", n=len(jvm)) if jvm else text.t("word.empty"), key_w=kw)
         env = self.settings.get("env") or {}
-        rows.kv("env", i18n.tf("{n} 项", n=len(env)) if env else i18n.t("空"), key_w=kw)
-        rows.kv(i18n.t("窗口"),
+        rows.kv("env", text.tf("count.items", n=len(env)) if env else text.t("word.empty"), key_w=kw)
+        rows.kv(text.t("word.window"),
                 f"{self.settings.get('width') or 848}×{self.settings.get('height') or 480}",
                 MUTED, key_w=kw)
 
@@ -882,9 +928,9 @@ class TUI:
         """
         hit = self._last_log()
         if not hit:
-            rows.kv(i18n.t("最近"), i18n.t("还没有启动记录"), MUTED, key_w=5)
+            rows.kv(text.t("left.last"), text.t("left.no_record"), MUTED, key_w=5)
             return
-        rows.kv(i18n.t("最近"), f"{clip(hit[0], 9)} {_rel_short(hit[1])}",
+        rows.kv(text.t("left.last"), f"{clip(hit[0], 9)} {_rel_short(hit[1])}",
                 MUTED, key_w=5)
 
     def _last_log(self) -> tuple[str, float] | None:
@@ -908,11 +954,11 @@ class TUI:
         total = len(self.instances)
 
         if not total:
-            scr.put(x, body_y, clip(i18n.t("还没有实例"), w), MUTED)
+            scr.put(x, body_y, clip(text.t("mid.empty"), w), MUTED)
             if body_h > 1:
-                scr.put(x, body_y + 1, clip(i18n.t("按 N 新建"), w), MUTED)
+                scr.put(x, body_y + 1, clip(text.t("hint.press_n"), w), MUTED)
             if body_h > 2:
-                scr.put(x, body_y + 2, clip(i18n.t("装完自动建实例"), w), MUTED)
+                scr.put(x, body_y + 2, clip(text.t("hint.auto_instance"), w), MUTED)
             return
 
         if self.sel < self.offset:
@@ -942,15 +988,15 @@ class TUI:
         max_y = pos["y"] + ri - 2
         row = self.current()
         if not row:
-            scr.put(x, y, clip(i18n.t("还没有实例"), w), MUTED)
-            for i, tip in enumerate((i18n.t("按 N 新建"), i18n.t("这里显示选中实例的配置")), 1):
+            scr.put(x, y, clip(text.t("mid.empty"), w), MUTED)
+            for i, tip in enumerate((text.t("hint.press_n"), text.t("mid.empty_hint")), 1):
                 if y + i <= max_y:
                     scr.put(x, y + i, clip(tip, w), MUTED)
             return
         try:
             self._right_body(x, y, w, max_y, row)
         except Exception as exc:                  # 配置读坏了也要说话，不能留一块空白
-            scr.put(x, y, clip(i18n.tf("读配置出错：{err}", err=f"{type(exc).__name__}: {exc}"), w), ERR)
+            scr.put(x, y, clip(text.tf("err.read_cfg", err=f"{type(exc).__name__}: {exc}"), w), ERR)
         if mh >= 5:
             try:
                 self._draw_mods_panel(x, pos["y"] + ri + 1, w,
@@ -985,12 +1031,12 @@ class TUI:
         scr = self.scr
         mods = self._panel_mods(row)
         if not mods:
-            scr.put(x, y, clip(i18n.t("没有模组"), w), MUTED)
+            scr.put(x, y, clip(text.t("mods.none"), w), MUTED)
             if y + 1 <= max_y:
-                scr.put(x, y + 1, clip(i18n.t("M 打开目录"), w), MUTED)
+                scr.put(x, y + 1, clip(text.t("mods.open_key"), w), MUTED)
             return
         on = sum(1 for m in mods if m["enabled"])
-        scr.put(x, y, clip(i18n.tf("启用 {n}/{total}", n=on, total=len(mods)), w), MUTED)
+        scr.put(x, y, clip(text.tf("mods.count", n=on, total=len(mods)), w), MUTED)
         for i, m in enumerate(mods[:max(0, max_y - y)]):
             mark = "· " if m["enabled"] else "× "
             style = 0 if m["enabled"] else MUTED
@@ -1027,7 +1073,7 @@ class TUI:
                 parent = None                 # JSON 读坏了就当原版，别抛到界面上
 
         lo, hi = cfg.get("memory_min"), cfg.get("memory_max")
-        mem = f"{lo / 1024:.1f}–{hi / 1024:.1f}G" if lo and hi else i18n.t("未设置")
+        mem = f"{lo / 1024:.1f}–{hi / 1024:.1f}G" if lo and hi else text.t("word.unset")
         jvm = [str(a) for a in (cfg.get("jvm_args") or [])]
         java, java_style = self._java_hint(
             cfg, self._need_java(ver) if has_version else 0)
@@ -1052,46 +1098,45 @@ class TUI:
     def _right_head(self, rows: _Rows, info: _InstanceView) -> None:
         """版本 / 名称 / 类型 / 内存 / 窗口 / Java，版本缺失时补一段修复提示。"""
         if info.has_version:
-            base = i18n.tf("基于 {ver}", ver=info.parent) if info.parent else i18n.t("原版")
+            base = text.tf("inst.based_on", ver=info.parent) if info.parent else text.t("word.vanilla")
             typ = base + f"  jar{'✓' if info.jar_ok else '✗'}"
             typ_style = OK if info.jar_ok else WARN
         else:                                 # 版本目录没了：多半是改名改坏了
-            typ, typ_style = i18n.t("版本缺失，启动会失败"), ERR
+            typ, typ_style = text.t("inst.ver_missing"), ERR
 
         head = [
-            (i18n.t("版本"), info.ver, 0 if info.has_version else ERR),
-            (i18n.t("名称"), info.name, 0),
-            (i18n.t("类型"), typ, typ_style),
+            (text.t("word.version"), info.ver, 0 if info.has_version else ERR),
+            (text.t("word.name"), info.name, 0),
+            (text.t("word.type"), typ, typ_style),
         ]
         # 英文键比中文长，键列宽度按实际文案算，不写死
         kw = max(5, max(dwidth(k) for k, _, _ in head) + 1)
-        win_label = i18n.t("窗口")
+        win_label = text.t("word.window")
         mem_line = f"{info.mem}  {win_label} {info.window}"
         if dwidth(mem_line) > rows.w - kw:    # 窄栏放不下就拆成两行
-            head += [(i18n.t("内存"), info.mem, 0), (win_label, info.window, 0)]
+            head += [(text.t("word.memory"), info.mem, 0), (win_label, info.window, 0)]
         else:
-            head += [(i18n.t("内存"), mem_line, 0)]
+            head += [(text.t("word.memory"), mem_line, 0)]
         head += [("Java", info.java, info.java_style)]
         for key, val, style in head:
             rows.kv(key, val, style, key_w=kw)
 
         if info.has_version:
             return
-        hint = i18n.t("版本目录找不到，启动会失败。按 E 改 instance.json 的 "
-                      "version，wmcl list 看已装的版本。")
+        hint = text.t("err.ver_dir")
         for line in _wrap(hint, max(1, rows.w - 2)):
             rows.line(line, MUTED)
 
     def _right_jvm(self, rows: _Rows, info: _InstanceView) -> None:
         """真会拼进 java 命令行的那一串；超过 6 行折叠成一句。"""
-        rows.section(i18n.t("JVM 参数"))
+        rows.section(text.t("right.jvm"))
         parts = _pack(info.argv, max(1, rows.w - 1))
         for part in parts[:6]:
             rows.line(part, 0)
         if len(parts) > 6:
-            rows.line(i18n.tf("…还有 {n} 行", n=len(parts) - 6), MUTED)
+            rows.line(text.tf("hint.more_lines", n=len(parts) - 6), MUTED)
         if not info.argv[2:]:                 # argv 前两项是 -Xms/-Xmx，之后才是用户参数
-            rows.line(i18n.t("（没有额外参数）"), MUTED)
+            rows.line(text.t("right.jvm_empty"), MUTED)
 
     def _right_env(self, rows: _Rows, info: _InstanceView) -> None:
         """环境变量压成一行：只有一条就原样写，多了只报个数。
@@ -1101,29 +1146,29 @@ class TUI:
         """
         items = [f"{k}={v}" for k, v in info.env.items()]
         if not items:
-            rows.line("env  空（跟全局）", MUTED)
+            rows.line(text.t("right.env_empty"), MUTED)
         elif len(items) == 1:
             rows.line(f"env  {items[0]}", 0)
         else:
-            rows.line(i18n.tf("env  {n} 项", n=len(items)), 0)
+            rows.line(text.tf("right.env_count", n=len(items)), 0)
 
     def _right_content(self, rows: _Rows, info: _InstanceView) -> None:
         """存档 / 模组 / 资源包数量 + 日志多久没动，压成一行（拆框后没整段给它）。"""
         when = (_rel_time(time.time() - info.log.stat().st_mtime)
-                if info.log.exists() else i18n.t("无"))
-        rows.line(f"{self._count_line(info.game)} · {i18n.tf('日志 {when}', when=when)}",
+                if info.log.exists() else text.t("word.none"))
+        rows.line(f"{self._count_line(info.game)} · {text.tf('right.log_when', when=when)}",
                   MUTED)
 
     def _count_line(self, game: Path) -> str:
         """「存档3 模组12 包2」；目录不存在或读不动就记 0。"""
         parts = []
-        for key, sub in (("存档{n}", "saves"), ("模组{n}", "mods"),
-                         ("包{n}", "resourcepacks")):
+        for key, sub in (("right.saves", "saves"), ("right.mods_n", "mods"),
+                         ("right.packs", "resourcepacks")):
             try:
                 n = sum(1 for p in (game / sub).iterdir() if not p.name.startswith("."))
             except OSError:
                 n = 0
-            parts.append(i18n.tf(key, n=n))
+            parts.append(text.tf(key, n=n))
         return " ".join(parts)
 
     def _right_dir(self, rows: _Rows, info: _InstanceView) -> None:
@@ -1131,7 +1176,7 @@ class TUI:
         if rows.max_y - rows.y < 2:       # 只剩最后一行就别挂个光秃秃的标题
             return
         rows.blank()
-        rows.section(i18n.t("目录"))
+        rows.section(text.t("word.folder"))
         rel = str(info.game).replace(str(Path.home()), "~")
         if dwidth(rel) > rows.w - 1:
             rel = f"…/{info.game.parent.name}/{info.game.name}"
@@ -1144,7 +1189,7 @@ class TUI:
         if not tail or rows.max_y - rows.y < 3:   # 放不下就整段不画
             return
         rows.blank()
-        rows.section(i18n.t("最近日志"))
+        rows.section(text.t("right.log"))
         for line in tail:
             rows.line(line, MUTED)
 
@@ -1192,7 +1237,7 @@ class TUI:
                 scr.resize()
                 h, w = scr.h, max(1, scr.w - 1)
                 win_h = 3                          # 单行对话框：顶边 + 输入行 + 底边
-                note = "⏎ 确定  Esc 取消"
+                note = text.t("hint.pick_short")
                 win_w = min(max(40, dwidth(label) + 6, dwidth(note) + 8), w - 4)
                 x0 = (w - win_w) // 2
                 y0 = max(1, (h - win_h) // 2)
@@ -1208,7 +1253,7 @@ class TUI:
                 # 不再画自绘的 ▏：这里开的是真光标，多一根竖线反而像两个插入点
                 shown, cur_col = crop_around(buf, cur, body_w)  # 插入点居中裁剪
                 scr.put(body_x, y0 + 1, shown, REVERSE if fresh else 0)
-                foot = " ⏎ 确定  Esc 取消 "   # 底边留白处嵌入提示，别再单占一行
+                foot = " " + text.t("hint.pick_short") + " "   # 底边留白处嵌入提示，别再单占一行
                 if dwidth(foot) <= win_w - 4:
                     scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1,
                             foot, MUTED)
@@ -1280,7 +1325,7 @@ class TUI:
             for i in range(rows):
                 if top + i < len(lines):
                     scr.put(2, 2 + i, fit(lines[top + i], max(0, w - 4)), 0)
-            scr.put(1, h - 1, fit(i18n.t(" ↑↓/jk 滚动  PgUp/PgDn 翻页  q 返回"), w - 1), MUTED)
+            scr.put(1, h - 1, fit(text.t("hint.log_scroll"), w - 1), MUTED)
             scr.flush()
             key = term.key()
             max_top = max(0, len(lines) - rows)
@@ -1307,7 +1352,7 @@ class TUI:
         except KeyboardInterrupt:
             rc = 130
         if pause:
-            print("\n" + i18n.tf("退出码 {rc}，按 q 回到界面…", rc=rc))
+            print("\n" + text.tf("msg.exit_code", rc=rc))
             self._wait_q()
         self.term.resume()
         self.scr.resize()
@@ -1354,15 +1399,15 @@ class TUI:
     def act_launch(self) -> None:
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有可启动的实例"))
+            return self.toast(text.t("err.no_instance"))
         # 没有已验证所有权的账号就别调起子进程了，省得挂起终端再报错。
         if auth.active_account() is None:
-            return self.toast(i18n.t("需要登录后才能启动") + " · L")
-        rc = self.external(["launch", row["dir"]], i18n.tf("启动 {name}", name=row["dir"]))
+            return self.toast(text.t("err.login_to_launch") + " · L")
+        rc = self.external(["launch", row["dir"]], text.tf("act.launch", name=row["dir"]))
         self.refresh()
         # 屏幕已经擦干净了，异常退出码得单独说一声，别静默
         if rc:
-            self.toast(i18n.tf("游戏退出（码 {rc}）", rc=rc))
+            self.toast(text.tf("msg.game_exit", rc=rc))
 
     def pick(self, title: str, items: list, note: str = "", start: int = 0) -> str | None:
         """全屏列表选择：输字过滤、↑↓ 选、⏎ 返回，Esc 取消。
@@ -1414,7 +1459,7 @@ class TUI:
 
                 body_x, body_w = x0 + 2, max(0, win_w - 4)
                 shown = tail_fit(filt, body_w)
-                scr.put(body_x, y0 + 1, shown if filt else tail_fit(i18n.t("输入可过滤"), body_w),
+                scr.put(body_x, y0 + 1, shown if filt else tail_fit(text.t("pick.filter"), body_w),
                         LABEL if filt else MUTED)   # 空过滤时显示灰色占位，光标仍停在最左
 
                 for r in range(rows):
@@ -1425,10 +1470,10 @@ class TUI:
                             fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
                             REVERSE if i == sel else 0)
                 if not view:
-                    scr.put(body_x, y0 + 3, clip(" " + i18n.tf("没有匹配的版本，⏎ 就用「{q}」", q=filt),
+                    scr.put(body_x, y0 + 3, clip(" " + text.tf("pick.no_match", q=filt),
                                                  body_w), WARN)
 
-                foot = i18n.t("↑↓ 选择  ⏎ 确定  Esc 取消")
+                foot = text.t("hint.pick")
                 cnt = f"{sel + 1}/{len(view)}" if view else "0/0"
                 line = f" {foot}   {cnt} "
                 scr.put(x0 + max(1, (win_w - dwidth(line)) // 2), y0 + win_h - 1,
@@ -1512,48 +1557,48 @@ class TUI:
         cur = self.current() or {}
         mc = self._pick_mc(cur)
         if not mc:
-            return self.toast(i18n.t("已取消新建"))
+            return self.toast(text.t("msg.new_cancel"))
         kind = self._pick_loader()
         if not kind:
-            return self.toast(i18n.t("已取消新建"))
+            return self.toast(text.t("msg.new_cancel"))
 
         loader = None
         if kind != "vanilla":
             loader = self._pick_loader_version(kind, mc)
             if loader is None:
-                return self.toast(i18n.t("已取消新建"))
+                return self.toast(text.t("msg.new_cancel"))
 
         default = self._default_name(mc, kind, loader)
-        inst_name = self.prompt(i18n.tf("实例名（回车用 {name}）", name=default), default)
+        inst_name = self.prompt(text.tf("prompt.new_inst", name=default), default)
         if inst_name is None:
-            return self.toast(i18n.t("已取消新建"))
+            return self.toast(text.t("msg.new_cancel"))
         inst_name = inst_name.strip() or default
 
         argv, what = self._install_cmd(mc, kind, loader)
         before = self._version_names()
-        rc = self.external(argv, i18n.tf("正在安装 {what}…", what=what))
+        rc = self.external(argv, text.tf("msg.installing", what=what))
         self.refresh()
         if rc != 0:
-            return self.toast(i18n.tf("安装失败（退出码 {rc}）", rc=rc))
+            return self.toast(text.tf("err.install", rc=rc))
         self._after_install(before, inst_name)
 
     def _pick_mc(self, cur: dict) -> str | None:
         """第一步：选游戏版本。拿不到列表就让手输；取消返回 None。"""
         if not self.meta.has_manifest:        # 冷启动首次：先给句话再等网络
-            self._flash(i18n.t("正在拉取版本列表…"))
+            self._flash(text.t("msg.fetching_versions"))
         choices = self._version_choices()
         if not choices:
-            self.toast(i18n.t("拉不到版本列表（没网？），直接输版本 id 也行"))
-            return self.prompt(i18n.t("游戏版本 id"), cur.get("version") or "") or None
+            self.toast(text.t("err.no_manifest"))
+            return self.prompt(text.t("prompt.version_id"), cur.get("version") or "") or None
         start = next((i for i, (_, val) in enumerate(choices)
                       if val == cur.get("version")), 0)
-        return self.pick(i18n.t("请选择游戏版本"), choices, start=start) or None
+        return self.pick(text.t("pick.choose_version"), choices, start=start) or None
 
     def _pick_loader(self) -> str | None:
         """第二步：要不要装加载器。"""
-        return self.pick(i18n.t("加载器"),
-                         [(i18n.t(label), kind) for label, kind in _LOADERS],
-                         i18n.t("想装模组就选 Fabric 或 NeoForge"))
+        return self.pick(text.t("word.loader"),
+                         [(text.t(label), kind) for label, kind in _LOADERS],
+                         text.t("hint.loader_mods"))
 
     def _pick_loader_version(self, kind: str, mc: str) -> str | None:
         """第三步：加载器版本。列表拉不到就让手输，空回车按 latest。"""
@@ -1574,9 +1619,9 @@ class TUI:
         except Exception:
             items = []                        # 网络出问题就退回手输，别中断向导
 
-        title = i18n.tf("选 {loader} 版本", loader=name)
+        title = text.tf("pick.loader_version", loader=name)
         if items:
-            v = self.pick(title, items, i18n.tf("回车={latest}", latest=items[0][1]))
+            v = self.pick(title, items, text.tf("hint.enter_latest", latest=items[0][1]))
         else:
             v = self.prompt(title, "latest")
         if v is None:
@@ -1622,105 +1667,105 @@ class TUI:
                 p = instance_cfg.rename(auto, inst_name)
                 self.refresh()
                 self._focus(p.name)
-                return self.toast(i18n.tf("已装好 {name}", name=p.name))
+                return self.toast(text.tf("msg.installed", name=p.name))
             except (FileExistsError, ValueError, OSError) as exc:
                 self.refresh()
                 self._focus(auto)
-                return self.toast(i18n.tf("已装好 {name}", name=auto) + f" — {exc}")
+                return self.toast(text.tf("msg.installed", name=auto) + f" — {exc}")
         if auto:
             self._focus(auto)
-        self.toast(i18n.tf("已装好 {name}", name=auto or inst_name))
+        self.toast(text.tf("msg.installed", name=auto or inst_name))
 
     def act_delete(self) -> None:
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有实例可删"))
+            return self.toast(text.t("err.nothing_to_delete"))
         mb = instance_cfg.size_of(row["dir"]) / 1024 / 1024
-        if not self.confirm(i18n.tf("删除「{name}」？{mb:.1f}MB，存档一并删除", name=row["dir"], mb=mb)):
-            return self.toast(i18n.t("已取消删除"))
+        if not self.confirm(text.tf("confirm.delete", name=row["dir"], mb=mb)):
+            return self.toast(text.t("msg.delete_cancel"))
         try:
             instance_cfg.remove(row["dir"])
         except OSError as exc:
-            return self.toast(i18n.tf("删除失败：{err}", err=exc))
+            return self.toast(text.tf("err.delete", err=exc))
         self.refresh()
-        self.toast(i18n.tf("已删除实例 {name}", name=row["dir"]))
+        self.toast(text.tf("msg.deleted", name=row["dir"]))
 
     def act_clone(self) -> None:
         """C：整目录复制，名字默认填好 <原名>-copy，可以直接改。"""
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有实例可复制"))
+            return self.toast(text.t("err.nothing_to_copy"))
         mb = instance_cfg.size_of(row["dir"]) / 1024 / 1024
-        if mb > 1024 and not self.confirm(i18n.tf("共 {gb:.1f} GB，整目录复制较慢，继续？", gb=mb / 1024)):
-            return self.toast(i18n.t("已取消复制"))
+        if mb > 1024 and not self.confirm(text.tf("confirm.copy_big", gb=mb / 1024)):
+            return self.toast(text.t("msg.copy_cancel"))
         default = row["dir"] + "-copy"
-        name = self.prompt(i18n.t("新实例名（可改，回车用默认）"), default)
+        name = self.prompt(text.t("prompt.inst_name"), default)
         if name is None:
-            return self.toast(i18n.t("已取消复制"))
-        self.toast(i18n.t("复制中…（存档、mods、日志一起拷）"))
+            return self.toast(text.t("msg.copy_cancel"))
+        self.toast(text.t("msg.copying"))
         self.draw()
         self.scr.flush()
         try:
             p = instance_cfg.clone(row["dir"], name or default)
         except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
-            return self.toast(i18n.tf("复制失败：{err}", err=exc))
+            return self.toast(text.tf("err.copy", err=exc))
         self.refresh()
         self._focus(p.name)
-        self.toast(i18n.tf("已复制为 {name}", name=p.name))
+        self.toast(text.tf("msg.copied", name=p.name))
 
     def act_rename(self) -> None:
         """r：实例改名，目录名和 instance.json 一起改。"""
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有实例可改名"))
-        new = self.prompt(i18n.t("实例新名字（回车=不改）"), row["dir"])
+            return self.toast(text.t("err.nothing_to_rename"))
+        new = self.prompt(text.t("prompt.rename_inst"), row["dir"])
         if not new or new == row["dir"]:
-            return self.toast(i18n.t("名字没变"))
+            return self.toast(text.t("msg.name_same"))
         try:
             p = instance_cfg.rename(row["dir"], new)
         except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
-            return self.toast(i18n.tf("改名失败：{err}", err=exc))
+            return self.toast(text.tf("err.rename", err=exc))
         self.refresh()
         self._focus(p.name)
         ver = instance_cfg.version_of(p.name)
         if not (Paths.versions / ver / f"{ver}.json").exists():
-            return self.toast(i18n.tf("已改名为 {name}，但版本找不到，按 E 修 version", name=p.name))
-        self.toast(i18n.tf("已改名为 {name}", name=p.name))
+            return self.toast(text.tf("msg.renamed_no_ver", name=p.name))
+        self.toast(text.tf("msg.renamed", name=p.name))
 
     def act_verify(self) -> None:
         """V：让服务端确认当前账号的令牌，顺便揭穿手改的 accounts.json。"""
         acc = auth.active_account()
         if not acc:
-            return self.toast(i18n.t("先登录"))
-        self.toast(i18n.t("正在校验…"))
+            return self.toast(text.t("err.login_first"))
+        self.toast(text.t("msg.verifying"))
         try:
             acc, state = auth.verify_account(acc, force=True, out=lambda m: None)
         except auth.AuthError as exc:
             self.refresh()
             return self.toast(str(exc).splitlines()[0])
         self.refresh()
-        self.toast(i18n.t("校验通过") if state != "offline"
-                   else i18n.t("网络不可用，先用本地缓存"))
+        self.toast(text.t("msg.verified") if state != "offline"
+                   else text.t("msg.offline"))
 
     def act_edit(self) -> None:
         """E：编辑当前实例的 instance.json。"""
         row = self.current()
         if not row:
-            return self.toast(i18n.t("没有实例可编辑"))
+            return self.toast(text.t("err.nothing_to_edit"))
         if not self._editor():
-            return self.toast(i18n.t("先 export EDITOR=vim（改配置靠它）"))
+            return self.toast(text.t("hint.set_editor"))
         self.external(["instance", "edit", row["dir"]],
-                      i18n.tf("编辑 {name}", name=f"{row['dir']}/instance.json"), pause=False)
+                      text.tf("act.edit", name=f"{row['dir']}/instance.json"), pause=False)
         self.refresh()
-        self.toast(i18n.tf("已读回 {name}", name=f"{row['dir']}/instance.json"))
+        self.toast(text.tf("msg.read_back", name=f"{row['dir']}/instance.json"))
 
     def act_settings(self) -> None:
         """e：编辑全局 settings.json。"""
         if not self._editor():
-            return self.toast(i18n.t("先 export EDITOR=vim（改配置靠它）"))
-        self.external(["settings", "edit"], i18n.t("编辑全局设置 settings.json"), pause=False)
+            return self.toast(text.t("hint.set_editor"))
+        self.external(["settings", "edit"], text.t("act.edit_settings"), pause=False)
         self.refresh()
-        self.toast(i18n.t("全局设置已重新加载"))
+        self.toast(text.t("msg.settings_reloaded"))
 
     @staticmethod
     def _editor() -> bool:
@@ -1734,12 +1779,12 @@ class TUI:
 
     def act_accounts(self) -> None:
         scr, term = self.scr, self.term
-        note = i18n.t("按 1-9 切换 · q 返回")
+        note = text.t("hint.tabs")
         while True:
             scr.resize()
             scr.clear()
             h, w = scr.h, max(1, scr.w - 1)
-            self._box(0, 1, w, max(3, h - 2), i18n.t("账号"))
+            self._box(0, 1, w, max(3, h - 2), text.t("word.account"))
             store = auth.load_store()
             rows = store["accounts"]
             for i, a in enumerate(rows[: max(0, h - 5)]):
@@ -1748,7 +1793,7 @@ class TUI:
                 style = REVERSE if a["uuid"] == store.get("active") else 0
                 scr.put(2, 2 + i, clip(txt, max(0, w - 4)), style)
             if not rows:
-                scr.put(2, 2, i18n.t("（没有账号，按 L 登录）"), MUTED)
+                scr.put(2, 2, text.t("acct.hint_login"), MUTED)
             scr.put(1, h - 1, fit(" " + note, w - 1), MUTED)
             scr.flush()
             key = term.key(1.0)
@@ -1760,24 +1805,24 @@ class TUI:
                 n = int(key)
                 if 1 <= n <= len(rows):
                     auth.set_active(rows[n - 1]["uuid"])
-                    note = i18n.tf("已切换到 {name}（q 返回）", name=rows[n - 1]["name"])
+                    note = text.tf("msg.switched", name=rows[n - 1]["name"])
 
     def act_doctor(self) -> None:
         row = self.current()
         vid = row["dir"] if row else None
         text = self.capture(lambda: run_doctor(vid, self.meta, self.settings))
-        title = i18n.tf("体检：{name}", name=vid) if vid else i18n.t("体检")
+        title = text.tf("msg.doctor", name=vid) if vid else text.t("act.doctor")
         self.show_text(title, text)
 
     def act_crash(self) -> None:
         row = self.current()
         path, kind = crash_mod.find_log(row["dir"] if row else None)
         if not path:
-            return self.toast(i18n.t("没找到日志，先启动一次"))
+            return self.toast(text.t("right.no_log"))
         buf = io.StringIO()
         with redirect_stdout(buf):
             crash_mod.summarize(path, kind)
-        self.show_text(i18n.tf("崩溃摘要：{name}", name=path.parent.parent.name), buf.getvalue())
+        self.show_text(text.tf("act.crash", name=path.parent.parent.name), buf.getvalue())
 
     # ------------------------------------------------------------ 主循环
     # ------------------------------------------------------------ 主循环
@@ -1860,26 +1905,25 @@ class TUI:
     # 键位表里这几项不直接对应 act_*，包一层让表保持纯数据
     def _login(self) -> None:
         """L：挂起界面跑登录，回来刷新账号信息。"""
-        self.external(["login"], i18n.t("登录微软账号"))
+        self.external(["login"], text.t("act.login"))
         self.refresh()
 
     def _open_instance_dir(self) -> None:
         self.open_dir(self.instance_dir())
 
     def _already_home(self) -> None:
-        self.toast(i18n.t("已经在主界面"))
+        self.toast(text.t("msg.at_main"))
 
     def _reload(self) -> None:
         """Ctrl-R：重扫实例，磁盘上手工改过也能看到。"""
         self.refresh()
-        self.toast(i18n.t("已刷新"))
+        self.toast(text.t("msg.refreshed"))
 
 
 def main() -> int:
-    i18n.set_lang(config.load_settings().get("lang"))
     if not sys.stdout.isatty() or not sys.stdin.isatty():
-        print(i18n.t("wmcl 的终端界面要在真实终端里跑（当前不是 tty）"))
-        print(i18n.t("非交互场景用子命令：wmcl list / wmcl launch <实例> / wmcl instance list"))
+        print(text.t("err.not_tty"))
+        print(text.t("err.need_tty_hint"))
         return 2
     return TUI().run()
 

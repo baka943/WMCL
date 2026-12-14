@@ -112,7 +112,6 @@ DEFAULTS = {
     # 需要额外参数时自己往 settings.json 里写（示例见 README）。
     "jvm_args": [],
     "env": {},
-    "lang": "auto",              # auto | zh | en（auto 看 LANG）
     # default | noctalia | /绝对路径/palette.json（配色交给 noctalia 管）
     "theme": "default",
     # 三栏宽度权重，左:中:右；0 = 不显示该栏（中栏至少 0.1）
@@ -128,7 +127,7 @@ DEFAULTS = {
 # 首次运行时写进 settings.json 的键：只放用户真正会调的东西。
 # 身份一律来自 accounts.json 里的微软登录结果，settings 里不存任何用户名/令牌。
 SETTINGS_KEYS = ("source", "java_path", "memory_min", "memory_max",
-                 "width", "height", "jvm_args", "env", "lang", "theme", "columns",
+                 "width", "height", "jvm_args", "env", "theme", "columns",
                  "verify_window", "clear_on_exit")
 
 
