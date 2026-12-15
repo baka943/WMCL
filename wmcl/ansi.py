@@ -506,6 +506,38 @@ class Screen:
                 row[cx + 1] = None
             cx += cw
 
+    def put_line(self, x: int, y: int, text: str, style: int = 0,
+                 width: int | None = None) -> int:
+        """Write a run of text from x, clipped to width columns; returns the next column.
+
+        Same glyph handling as put(), inlined: one call per log row instead of one per
+        character is what makes paging a 4000-line buffer cheap.
+        """
+        if y < 0 or y >= self.h or not text or x >= self.w:
+            return x
+        row = self._buf[y]
+        limit = self.w if width is None else min(self.w, x + width)
+        cx = max(0, x)
+        for ch in text:
+            cw = 2 if char_width(ch) == 2 else 1
+            if cx + cw > limit:
+                if cw == 2 and cx < limit:
+                    row[cx] = (" ", 0)            # 宽字符放不下：整格留空
+                break
+            cell = row[cx]
+            if cell is None:                      # 覆盖到宽字符的右半格
+                if cx > 0:
+                    row[cx - 1] = (" ", 0)
+            elif char_width(cell[0]) == 2 and cx + 1 < self.w:
+                row[cx + 1] = (" ", 0)
+            if cw == 2:
+                row[cx] = (ch, style)
+                row[cx + 1] = None
+            else:
+                row[cx] = (ch, style)
+            cx += cw
+        return cx
+
     def fill(self, x: int, y: int, width: int, ch: str = " ", style: int = 0) -> None:
         for i in range(width):
             self.put(x + i, y, ch, style)
@@ -559,20 +591,40 @@ class Screen:
             # 终端里一个汉字占两格，只补半边、或把尾巴留给终端自己擦，
             # 宽字符、全角标点、反色高亮都会在原地留下半个字的残影
             # （真机上“版本 neoforge-26.2.0.96 → 改名后”串成一行乱码就是这个）。
-            # 每格都绝对定位重写一遍，宽度算错也不会连累同一行后面的字。
-            for x in range(self.w):
+            prev[:] = cur
+            if all(c == (" ", 0) for c in cur):
+                # 整行都是默认样式的空格：清行比逐格写空格便宜得多
+                out.append(f"\x1b[{y + 1};1H\x1b[2K")
+                last_style = None
+                continue
+            x = 0
+            while x < self.w:
                 cell = cur[x]
-                prev[x] = cell
                 if cell is None:      # 宽字符的第二格，头部那一笔已经占掉了
+                    x += 1
                     continue
                 ch, style = cell
                 if style != last_style:
                     out.append(sgr(style))
                     last_style = style
-                # 每个字符都绝对定位：终端把某个字形算成 1 列还是 2 列，都不会
-                # 让同一行后面的字累积偏移（真机上整行被顶出去就是这么来的）
-                out.append(f"\x1b[{y + 1};{x + 1}H")
-                out.append(ch)
+                if ch.isascii():
+                    # 连续的 ASCII（宽高都是 1 列，任何终端都一样）：一次定位整段输出。
+                    # 日志页这种满屏 ASCII 的视图，一行从 100 个 CUP 降到 1 个。
+                    run: list[str] = []
+                    while x < self.w:
+                        c = cur[x]
+                        if c is None or c[1] != style or not c[0].isascii():
+                            break
+                        run.append(c[0])
+                        x += 1
+                    out.append(f"\x1b[{y + 1};{x - len(run) + 1}H")
+                    out.append("".join(run))
+                else:
+                    # 非 ASCII（含框线、CJK）：仍然每字绝对定位，宽度算错的终端
+                    # 也不会把这一行后面的字累积顶出去（真机上整行被顶出去就是这么来的）
+                    out.append(f"\x1b[{y + 1};{x + 1}H")
+                    out.append(ch)
+                    x += 1
         if out:
             out.append("\x1b[0m")
             write("".join(out))

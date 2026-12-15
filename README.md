@@ -31,6 +31,112 @@ Contact: **gzmn@vip.qq.com**
 
 ---
 
+## v1.22.3 改了什么（令牌过期时一步重登）
+
+以前令牌过期又续不了，只有在 `wmcl launch` 跑起来以后才会在日志页里看到
+`Token expired and there is no refresh_token; sign in again` —— 然后退回主界面、按 `L`、
+再按 `⏎`。现在这件事提前到按键那一刻。
+
+### `auth.can_renew()`
+
+续期的前提是 **refresh_token 和 client_id 都在**（`ensure_fresh()` 的 `resolve_client_id()`
+分支就是这个意思）。新增：
+
+```python
+def can_renew(account: dict | None) -> bool:
+    if not account or not account.get("refresh_token"):
+        return False
+    try:
+        resolve_client_id()
+    except MissingClientId:
+        return False
+    return True
+```
+
+### 主界面 `⏎` 先问一句
+
+`act_launch()` 在拉子进程之前判断 `token_remaining(acct) <= 0 and not can_renew(acct)`：
+
+- 弹底栏 `[y/N]`：`MC token expired and cannot renew: sign in now?`
+- `y` → `relogin()`：挂起界面跑 `wmcl login`（设备码流程照常显示、等 `q` 回来），成功后
+  `refresh()` 并**自动接着启动**当前实例；`expires_at` 没变大（取消/失败）就停下并 toast；
+- `n` → 留在主界面，toast `Sign in with a Microsoft account first · L`；
+- 没配 client_id 时**不挂终端**：直接 toast
+  `No client_id: set WMCL_CLIENT_ID or run `wmcl login --client-id <id>``，因为 login 缺 id 也是白跑。
+
+### 日志页也可以就地重登
+
+`refresh_token` 本身失效（`invalid_grant`）只有真去续才知道，`can_renew()` 猜不出来。所以
+日志页底栏加了 `L login`：启动报 `sign in again` 时不用退回主界面，按 `L` 挂起登录，
+回来还在日志页。
+
+### 零碎
+
+- 左栏账号徽标改成**过期优先播报**：`expired` 比 `unverified` 更该先说，否则用户看
+  「没验证」去找 `V`，实际该去 `L`；
+- `ensure_fresh()` 里没有 refresh_token 的报错补上可执行命令：`sign in again with `wmcl login``；
+- 新增 `tests/test_relogin.py`：`can_renew` 的三种组合（无 refresh_token / 无 client_id /
+  两者都在）+ 三段 pty（过期弹确认、答 `n` 不启动、有效令牌不打扰、答 `y` 但没 id 时点明配置）。
+
+## v1.22.2 改了什么（修主界面 `g` 打不开日志页）
+
+底栏一直在画 `g log`，但 `_MAIN_KEYS` 里从来没加过 `g` —— 键表是纯数据字典，漏一行
+就静默没反应，`_on_key_main()` 也不会报错。现在补上 `"g": "_open_log"`：
+
+```python
+def _open_log(self) -> None:
+    if self.game is None:
+        self.toast(text.t("msg.no_log"))   # No game log yet: press Enter to launch an instance first
+        return
+    self.push("log")
+```
+
+顺手加了守护：`tests/test_text.py` 断言「底栏画出来的键都真的能用」（`HINTS_MAIN` 的每一项除
+`↑↓`、`⏎`、`q` 外都必须在 `_MAIN_KEYS` 里）；`tests/test_game_log.py` 的 pty 用例改成先进主界面、
+真按一次 `g` 再检查日志页，而不是构造时就 `push("log")` —— 后者绕过了按键，正好让这个 bug 漏过。
+
+## v1.22.1 改了什么（日志自动换行 + 翻页性能）
+
+### 超宽行折行，而不是被右框裁掉
+
+`_wrap_log()` 按显示宽度硬折，续行缩进两格（`_LOG_INDENT = "  "`），一条记录仍然读成一条。
+日志文本在 `logpipe` 里已经剥掉 ANSI，所以这里只是列宽算术，不用处理转义。
+
+滚动单位从「逻辑行」改成「显示行」：视图位置是 `(log_line, log_seg)`（缓冲行号 + 该行第几段）。
+跟尾时不再用 `total - body_h` 估算，而是从最后一行往回走 `body_h` 个显示行得到顶部位置，
+所以长行折成三段时底部也永远贴着最新输出。`PgUp`/`PgDn` 走一屏显示行，`↑`/`↓` 走一格。
+框角除了 `run 0:12` 还带 `行号/总行数`。
+
+### 折行缓存
+
+4000 行 × 160 列全量折一次实测 **84 ms**，每帧都做显然不行。所以只折屏幕上的 ~40 行，
+结果按 **绝对行号** 缓存（`{绝对行号: [段...]}`）：
+
+- `GameLog.base` 记录环缓冲已经丢掉了多少行，绝对行号 = `base + 下标`，老行被挤掉时
+  缓存按 `base` 增量淘汰，不会因为下标整体前移而全部失效；
+- 宽度变了（窗口拉伸）才清整表；
+- 颜色判定 `_log_style()` 同一份缓存里存，一行只扫一遍。
+
+缓存命中后单行折行 **0.02 ms**，一整屏（折行 + 写入）约 **1.5 ms**。
+
+### flush：连续 ASCII 合一次定位
+
+之前 `Screen.flush()` 对每个格子发一个 `\x1b[y;xH` 绝对定位（当年为了修宽字符算错宽度
+导致整行偏移），满屏 ASCII 的日志页一帧就是 ~3500 个 CUP。
+
+现在分两条路：
+
+- **连续 ASCII**（`str.isascii()`，任何终端都是 1 列）→ 一次 `CUP` 后整段输出；
+- **非 ASCII**（框线、CJK、emoji）→ 仍每字绝对定位，宽度算错的终端也不会把后面的字顶出去；
+- **整行默认样式空格** → 一条 `\x1b[2K` 清行，不再写 100 个空格。
+
+日志页翻一页的 escape 输出从 **39 KB / 3556 个 CSI 降到 5 KB / 187 个**，老机器上的手感差别
+就来自这里。同时 `Screen.put_line()` 把「一行一次调用」内联成批量写，替代逐字符 `put()`。
+
+`tests/test_ansi.py` 的残影断言同步改成「改过的行整行与缓冲一致」（内容比对比「每格都有 CUP」
+更强，也不再和实现细节耦合）；`tests/test_game_log.py` 加了一段软换行 pty 用例：220 个 `A`
+必须全部出现在屏上、续行缩进两格、`tail-marker` 仍贴底、`↑` 走一格。
+
 ## v1.22.0 改了什么（文案全英文化 + 删掉备用屏隔离）
 
 ### 文案：界面、CLI、报错、docstring 全英文

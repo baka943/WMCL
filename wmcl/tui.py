@@ -44,7 +44,8 @@ from pathlib import Path
 from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg, java as java_mod, logpipe, skin, text
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
                    LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
-                   Screen, Term, clip, crop_around, dwidth, fit, rgb, tail_fit, wrap)
+                   Screen, Term, char_width, clip, crop_around, dwidth, fit, rgb,
+                   tail_fit, wrap)
 from . import ansi, theme
 from .config import Paths
 from .doctor import run as run_doctor
@@ -105,7 +106,7 @@ HINTS_MODS = (
 
 HINTS_LOG = (
     ("↑↓", "act.scroll"), ("PgUp/PgDn", "act.page"), ("f", "act.follow"),
-    ("h", "act.back"), ("q", "act.quit"),
+    ("L", "act.login_short"), ("h", "act.back"), ("q", "act.quit"),
 )
 
 
@@ -124,6 +125,34 @@ def _log_style(line: str) -> int:
     if "WARN" in line or "WARNING" in line:
         return WARN
     return 0
+
+
+_LOG_INDENT = "  "
+
+
+def _wrap_log(line: str, width: int) -> list[str]:
+    """Split a log line into display rows no wider than `width` columns.
+
+    Wrapped continuation rows get a two-column indent so one log record still reads as
+    one record. The text is already ANSI-free (logpipe strips it), so this is plain
+    column arithmetic -- hard breaks at the edge, no word hunting: a stack trace reads
+    fine either way and hard breaks never chew up more width than they need.
+    """
+    if width <= 2 or dwidth(line) <= width:
+        return [line]
+    out: list[str] = []
+    cur = ""
+    w = 0
+    for ch in line:
+        cw = 2 if char_width(ch) == 2 else 1
+        if w + cw > width:
+            out.append(cur)
+            cur, w = _LOG_INDENT, len(_LOG_INDENT)
+        cur += ch
+        w += cw
+    if cur:
+        out.append(cur)
+    return out
 
 
 def _pack(args: list[str], width: int) -> list[str]:
@@ -274,6 +303,7 @@ _MAIN_KEYS = {
     "d": "act_doctor",
     "c": "act_crash",
     "l": "_open_instance_dir",
+    "g": "_open_log",
     "h": "_already_home",
     CTRL_R: "_reload",
 }
@@ -356,9 +386,14 @@ class TUI:
         self.mods_dir: Path = Paths.instances
         # 后台跑着的游戏：日志收进 logpipe.GameLog，界面按 g 翻
         self.game: logpipe.GameLog | None = None
-        self.log_off = 0
         self.log_follow = True
+        self.log_line = 0                    # 窗口顶部：缓冲内相对行号
+        self.log_seg = 0                     # 该行内的首个显示段（换行后的第几段）
         self._log_h = 10
+        self._log_w = 0                       # 折行缓存对应的宽度
+        self._log_segs: dict[int, list[str]] = {}   # 绝对行号 → 折行结果
+        self._log_sty: dict[int, int] = {}          # 绝对行号 → 颜色
+        self._log_base = 0
         self._game_rev = 0
         self._game_done = False
         self.mod_sel = 0
@@ -671,26 +706,144 @@ class TUI:
         title = text.t("log.title")
         if g and g.label:
             title = f"{title} · {g.label}"
-        self._box(0, pos["y"], w, pos["hb"], title, self._game_state({"dir": g.label}) if g else "")
+        extra = self._game_state({"dir": g.label}) if g else ""
+        if g and g.count():
+            extra = f"{extra} {self.log_line + 1}/{g.count()}".strip()
+        self._box(0, pos["y"], w, pos["hb"], title, extra)
         body_y, body_h = pos["body_y"], pos["body_h"]
         self._log_h = max(1, body_h)
         if body_y <= 0 or body_h <= 0:
             return
-        x, iw = 2, w - 4
+        x, iw = 2, max(1, w - 4)
         total = g.count() if g else 0
         if not total:
             scr.put(x, body_y, clip(text.t("log.empty"), iw), MUTED)
         else:
-            bottom = max(0, total - body_h)
-            start = bottom if self.log_follow else max(0, min(self.log_off, bottom))
+            self._sync_log_cache(g)
             if self.log_follow:
-                self.log_off = bottom
-            for i, line in enumerate(g.window(start, body_h)):
-                scr.put(x, body_y + i, clip(line, iw), _log_style(line))
+                line, seg = self._log_back_position(g, iw, body_h)
+                self.log_line, self.log_seg = line, seg
+            else:
+                self.log_line, self.log_seg = self._log_clamp(g, iw)
+            for i, (s, st) in enumerate(self._log_fill(g, iw, self.log_line,
+                                                       self.log_seg, body_h)):
+                scr.put_line(x, body_y + i, s, st, iw)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
             self.hints(h - 1, w - 1, HINTS_LOG)
+
+    # ---- 日志折行缓存：环形缓冲一直在丢旧行，缓存按绝对行号存，按需淘汰
+    def _sync_log_cache(self, g) -> None:
+        """Drop cached rows the ring buffer has already discarded (or all of them on a new process)."""
+        b = g.base
+        if b == self._log_base:
+            return
+        if b < self._log_base:
+            self._log_segs.clear()
+            self._log_sty.clear()
+        else:
+            for a in range(self._log_base, b):
+                self._log_segs.pop(a, None)
+                self._log_sty.pop(a, None)
+        self._log_base = b
+
+    def _log_segments(self, g, idx: int, width: int) -> list[str]:
+        """Wrapped rows of buffer line idx, cached by absolute line number and width.
+
+        Wrapping is O(columns) per line, so folding 4000 lines every frame would be
+        silly; only the ~40 lines on screen are ever wrapped, and scrolling back
+        re-uses them.
+        """
+        if width != self._log_w:
+            self._log_segs.clear()
+            self._log_sty.clear()
+            self._log_w = width
+        a = g.base + idx
+        segs = self._log_segs.get(a)
+        if segs is None:
+            raw = g.line(idx)
+            segs = _wrap_log(raw, width)
+            self._log_segs[a] = segs
+            self._log_sty[a] = _log_style(raw)
+        return segs
+
+    def _log_back_position(self, g, width: int, budget: int) -> tuple[int, int]:
+        """Walk back `budget` display rows from the very end; returns the top (line, seg)."""
+        total = g.count()
+        if total <= 0:
+            return 0, 0
+        idx = total - 1
+        pos = len(self._log_segments(g, idx, width)) - 1
+        left = max(1, budget) - 1
+        while left > 0:
+            if pos > 0:
+                pos -= 1
+            elif idx > 0:
+                idx -= 1
+                pos = len(self._log_segments(g, idx, width)) - 1
+            else:
+                break
+            left -= 1
+        return idx, pos
+
+    def _log_clamp(self, g, width: int) -> tuple[int, int]:
+        """Clamp (line, seg) into the current buffer."""
+        total = g.count()
+        if total <= 0:
+            return 0, 0
+        idx = max(0, min(self.log_line, total - 1))
+        pos = max(0, min(self.log_seg, len(self._log_segments(g, idx, width)) - 1))
+        return idx, pos
+
+    def _log_fill(self, g, width: int, line: int, seg: int,
+                  budget: int) -> list[tuple[str, int]]:
+        """Collect up to `budget` display rows starting at (line, seg)."""
+        out: list[tuple[str, int]] = []
+        total = g.count()
+        idx, pos = line, seg
+        while len(out) < budget and idx < total:
+            segs = self._log_segments(g, idx, width)
+            style = self._log_sty[g.base + idx]
+            while pos < len(segs) and len(out) < budget:
+                out.append((segs[pos], style))
+                pos += 1
+            idx += 1
+            pos = 0
+        return out
+
+    def _at_tail(self, g, width: int, budget: int) -> bool:
+        """True when the view is already showing the last screenful."""
+        return (self.log_line, self.log_seg) >= self._log_back_position(g, width, budget)
+
+    def _log_move(self, g, width: int, delta: int, budget: int) -> None:
+        """Shift the view by `delta` display rows (negative = up), one row at a time."""
+        if self.log_follow:
+            self.log_line, self.log_seg = self._log_back_position(g, width, budget)
+            self.log_follow = False
+        idx, pos = self.log_line, self.log_seg
+        total = g.count()
+        step = 1 if delta > 0 else -1
+        for _ in range(abs(int(delta))):
+            if step > 0:
+                segs = self._log_segments(g, idx, width)
+                if pos + 1 < len(segs):
+                    pos += 1
+                elif idx + 1 < total:
+                    idx += 1
+                    pos = 0
+                else:
+                    break
+            elif pos > 0:
+                pos -= 1
+            elif idx > 0:
+                idx -= 1
+                pos = len(self._log_segments(g, idx, width)) - 1
+            else:
+                break
+        self.log_line, self.log_seg = idx, pos
+        if step > 0:
+            self.log_follow = self._at_tail(g, width, budget)
 
     def _game_state(self, row: dict) -> str:
         """Running state in the corner of the instance box / log box; empty when it is another instance.
@@ -983,15 +1136,16 @@ class TUI:
         """
         if not acc:
             return text.t("left.login_key"), MUTED
+        rem = auth.token_remaining(acc)
+        if rem <= 0:
+            # 过期先播报：这时按 ⏎ 会被引导去重登，别让人以为只是「没验证」
+            return text.t("acct.expired"), WARN
         state = auth.verification(acc)
         if state != "verified":
             if w < 14:
                 return text.t("acct.unverified"), WARN
             label = "acct.unverified_v" if state == "none" else "acct.reverify_v"
             return text.t(label), WARN
-        rem = auth.token_remaining(acc)
-        if rem <= 0:
-            return text.t("acct.expired"), WARN
         if w < 12:                       # 窄栏塞不下时长，只写「正版」
             return text.t("acct.genuine"), OK
         return text.tf("acct.genuine_ttl",
@@ -1518,10 +1672,37 @@ class TUI:
         if not row:
             return self.toast(text.t("err.no_instance"))
         # 没有已验证所有权的账号就别调起子进程了，省得挂起终端再报错。
-        if auth.active_account() is None:
+        acct = auth.active_account()
+        if acct is None:
             return self.toast(text.t("err.login_to_launch") + " · L")
+        # 令牌已过期又续不了（没 refresh_token / 没 client_id）：先在界面里重登，
+        # 别等启动到一半把「sign in again」报在日志页里，再让用户自己按 L
+        if auth.token_remaining(acct) <= 0 and not auth.can_renew(acct):
+            if not self.confirm(text.t("confirm.relogin")):
+                return self.toast(text.t("err.login_to_launch") + " · L")
+            if not self.relogin():
+                return
         # 日志一律由 logpipe 接管，界面不挂起
         self.start_game(row)
+
+    def relogin(self) -> bool:
+        """Suspend the UI, run `wmcl login`, then report whether a usable token landed.
+
+        Compared by expires_at: a failed or cancelled device-code flow leaves the account
+        untouched, so the caller can stop instead of launching with a dead token.
+        """
+        try:
+            auth.resolve_client_id()               # login 与 launch 用同一个 id，别再撞 invalid_grant
+        except auth.MissingClientId:
+            self.toast(text.t("err.need_client_id"))
+            return False
+        before = int((auth.active_account() or {}).get("expires_at", 0))
+        rc = self.external(["login"], text.t("act.login"))
+        self.refresh()
+        acc = auth.active_account() or {}
+        ok = rc == 0 and int(acc.get("expires_at", 0)) > before
+        self.toast(text.t("msg.signed_in") if ok else text.t("err.login_failed"))
+        return ok
 
     def start_game(self, row: dict) -> None:
         """Launch the game in the background with its log buffered; the UI never suspends and g opens the view.
@@ -1537,7 +1718,10 @@ class TUI:
         except OSError as exc:
             return self.toast(text.tf("err.open", err=exc))
         self._game_rev, self._game_done = 0, False
-        self.log_off, self.log_follow = 0, True
+        self.log_line, self.log_seg = 0, 0
+        self.log_follow = True
+        self._log_segs.clear()
+        self._log_sty.clear()
         self.push("log")
 
     def pick(self, title: str, items: list, note: str = "", start: int = 0) -> str | None:
@@ -2007,38 +2191,41 @@ class TUI:
         return self._on_key_main(key)
 
     def _on_key_log(self, key: str) -> bool:
-        """Log view: scroll, page, f to follow, h back to the main screen.
-        """
+        """Log view: scroll by display row, page, f to follow, h back."""
         g = self.game
-        total = g.count() if g else 0
-        page = max(1, self._log_h - 1)
-        bottom = max(0, total - self._log_h)
         if key in ("h", ESC):
             return self.back()
         if key == "q":
             return False                      # 和主界面一致：q 退出程序
+        if key == "L":
+            # 启动报「sign in again」时就地重登，不用退回主界面再来一遍
+            self.relogin()
+            return True
+        if not g:
+            return True
+        width = max(1, self.scr.w - 4)
+        budget = max(1, self._log_h)
+        page = max(1, budget - 1)
         if key == "f":
-            self.log_follow = not self.log_follow
             if self.log_follow:
-                self.log_off = bottom
+                self.log_follow = False
+                self.log_line, self.log_seg = self._log_back_position(g, width, budget)
+            else:
+                self.log_follow = True
         elif key in (UP, "k"):
-            self.log_follow = False
-            self.log_off = max(0, self.log_off - 1)
+            self._log_move(g, width, -1, budget)
         elif key in (DOWN, "j"):
-            self.log_off = min(bottom, self.log_off + 1)
-            self.log_follow = self.log_off >= bottom
+            self._log_move(g, width, 1, budget)
         elif key == PGUP:
-            self.log_follow = False
-            self.log_off = max(0, self.log_off - page)
+            self._log_move(g, width, -page, budget)
         elif key == PGDN:
-            self.log_off = min(bottom, self.log_off + page)
-            self.log_follow = self.log_off >= bottom
+            self._log_move(g, width, page, budget)
         elif key == HOME:
             self.log_follow = False
-            self.log_off = 0
+            self.log_line, self.log_seg = 0, 0
         elif key == END:
             self.log_follow = True
-            self.log_off = bottom
+            self.log_line, self.log_seg = self._log_back_position(g, width, budget)
         self.scr.invalidate()
         return True
 
@@ -2096,6 +2283,14 @@ class TUI:
             self.sel = min(last, self.sel + page)
 
     # 键位表里这几项不直接对应 act_*，包一层让表保持纯数据
+    def _open_log(self) -> None:
+        """g: open the game log view; say so when nothing has been launched yet.
+        """
+        if self.game is None:
+            self.toast(text.t("msg.no_log"))
+            return
+        self.push("log")
+
     def _login(self) -> None:
         """L: suspend the UI, run login, then refresh account info.
         """

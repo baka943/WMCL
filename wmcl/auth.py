@@ -529,6 +529,22 @@ def token_remaining(account: dict) -> int:
     return int(account.get("expires_at", 0) - time.time())
 
 
+def can_renew(account: dict | None) -> bool:
+    """True when ensure_fresh() can renew this account without a new sign-in.
+
+    Renewal needs a refresh_token *and* a client_id. Without either, the token cannot be
+    renewed once it expires, so callers should send the user to `wmcl login` instead of
+    launching and then failing inside the log view.
+    """
+    if not account or not account.get("refresh_token"):
+        return False
+    try:
+        resolve_client_id()
+    except MissingClientId:
+        return False
+    return True
+
+
 def token_state(account: dict) -> str:
     """One-line state for `wmcl accounts` / the UI: verified or not, plus cache time left."""
     st = verification(account)
@@ -569,7 +585,7 @@ def ensure_fresh(account: dict, out=print) -> dict:
         if token and remaining > 0:
             out("  [warn] no refresh_token; the cached token cannot be renewed after it expires")
             return account
-        raise AuthError("Token expired and there is no refresh_token; sign in again")
+        raise AuthError("Token expired and there is no refresh_token; sign in again with `wmcl login`")
 
     out("  refreshing Microsoft token...")
     try:

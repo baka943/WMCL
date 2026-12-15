@@ -40,6 +40,7 @@ class GameLog:
         self.maxlen = max(100, int(maxlen))
         self.t0 = time.time()
         self.lines: list[str] = []
+        self.base = 0                # 已被环缓冲丢掉的行数（绝对行号 = base + 下标）
         self.rev = 0                 # 每追加一段自增，界面拿它比对
         self.rc: int | None = None   # 进程退出码；None 表示还在跑
         self._buf = b""
@@ -98,6 +99,7 @@ class GameLog:
             over = len(self.lines) - self.maxlen
             if over > 0:
                 del self.lines[:over]             # 批量削，不逐条 pop(0)
+                self.base += over
             self.rev += 1
 
     # ------------------------------------------------------------ 读给界面
@@ -111,6 +113,13 @@ class GameLog:
             total = len(self.lines)
             start = max(0, min(start, max(0, total - n)))
             return self.lines[start:start + n]
+
+    def line(self, i: int) -> str:
+        """One buffered line by relative index; empty when out of range."""
+        with self._lock:
+            if -len(self.lines) <= i < len(self.lines):
+                return self.lines[i]
+            return ""
 
     def count(self) -> int:
         with self._lock:
