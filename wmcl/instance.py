@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""实例级配置：一个实例 = instances/<目录名>/，指向 versions/<版本 id>。
+"""Per-instance config: one instance = instances/<folder>/, pointing at versions/<version id>.
 
-同一个版本可以开多份实例（生存服 / 红石测试 / 模组服），各自有独立的 gameDir
-（存档、mods、日志、资源包），但 assets / libraries / client jar 全局共享，不会重复下载。
+The same version can back several instances (survival / redstone test / modded), each
+with its own gameDir (saves, mods, logs, resource packs), while assets / libraries /
+client jar are shared globally and never downloaded twice.
 
-instance.json 必须有 version；缺失就是坏实例，TUI 会直说「版本缺失」而不是猜。
-优先级：实例 instance.json > 全局 settings.json > 内置默认。
-新建实例时所有键直接写成当时全局配置的值（不是 null），打开文件就知道实际在用什么；
-env 按键合并，jvm_args_extra 追加到全局 jvm_args 后面。
+instance.json must carry version; a missing version is a broken instance and the TUI
+says "version missing" rather than guessing.
+Priority: instance instance.json > global settings.json > built-in defaults.
+Creating an instance writes every key as the current global value (not null), so the
+file shows what is really in use; env merges key by key, jvm_args_extra appends to
+global jvm_args.
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from .config import Paths, load_settings
 FILE = "instance.json"
 
 def defaults(settings: dict | None = None) -> dict:
-    """实例模板的默认值 = 当前全局配置的值（不是 null，打开就知道实际在用什么）。"""
+    """Template defaults = the current global settings (not null, so the file shows what is in use)."""
     s = settings if settings is not None else load_settings()
     return {
         "version": "",              # 指向 versions/<version>，空则用目录名
@@ -51,7 +54,7 @@ def load(name: str) -> dict:
     try:
         data = json.loads(p.read_text("utf-8"))
     except Exception as exc:
-        print(f"[warn] {p} 解析失败，忽略实例配置：{exc}")
+        print(f"[warn] {p} could not be parsed, ignoring instance config: {exc}")
         return {}
     if not isinstance(data, dict):
         return {}
@@ -77,7 +80,7 @@ def save(name: str, data: dict, base: dict | None = None) -> Path:
 
 def write_template(name: str, version: str | None = None,
                    settings: dict | None = None) -> Path:
-    """写出完整字段的实例配置：默认值取当前全局配置（不覆盖全局）。"""
+    """Write a fully populated instance config: defaults come from current globals (global is not overwritten)."""
     data = defaults(settings)
     data["version"] = version or name
     data["name"] = name
@@ -85,7 +88,7 @@ def write_template(name: str, version: str | None = None,
 
 
 def ensure(version: str) -> Path:
-    """版本装完后调用：保证有一个指向它的实例（默认目录名 = 版本 id）。"""
+    """Called after a version install: ensure an instance pointing at it exists (folder defaults to the version id)."""
     p = path(version)
     if p.exists():
         return p
@@ -93,17 +96,17 @@ def ensure(version: str) -> Path:
 
 
 def new(version: str, name: str | None = None) -> Path:
-    """新建实例。name 省略时用版本 id，被占用则依次 -2、-3。"""
+    """Create an instance; name defaults to the version id, deduplicated as -2, -3 when taken."""
     if not (Paths.versions / version / f"{version}.json").exists():
-        raise FileNotFoundError(f"版本 {version} 还没安装，先 wmcl install {version}")
+        raise FileNotFoundError(f"Version {version} is not installed; run wmcl install {version} first")
     if name is not None:
         name = name.strip()
         if not name:
-            raise ValueError("实例名不能为空")
+            raise ValueError("Instance name must not be empty")
         if _BAD_NAME.search(name):
-            raise ValueError('实例名不能包含 \\ / : * ? " < > | 或空格')
+            raise ValueError('Instance name must not contain \\ / : * ? " < > | or spaces')
         if (Paths.instances / name).exists():
-            raise FileExistsError(f"实例 {name} 已存在（wmcl instance list 看现有实例）")
+            raise FileExistsError(f"Instance {name} already exists (wmcl instance list shows the current ones)")
         target = name
     else:
         target, n = version, 2
@@ -117,9 +120,9 @@ def new(version: str, name: str | None = None) -> Path:
 def _check_name(name: str) -> str:
     name = name.strip()
     if not name:
-        raise ValueError("实例名不能为空")
+        raise ValueError("Instance name must not be empty")
     if _BAD_NAME.search(name):
-        raise ValueError('实例名不能包含 \\ / : * ? " < > | 或空格')
+        raise ValueError('Instance name must not contain \\ / : * ? " < > | or spaces')
     return name
 
 
@@ -132,7 +135,7 @@ def _unique_copy_name(base: str) -> str:
 
 
 def size_of(name: str) -> int:
-    """实例目录占用字节数，用于删除/复制前给个心理准备。"""
+    """Bytes used by an instance folder, so remove/copy can warn first."""
     d = Paths.instances / name
     if not d.is_dir():
         return 0
@@ -147,34 +150,35 @@ def size_of(name: str) -> int:
 
 
 def remove(name: str) -> Path:
-    """删除整个实例目录（含存档、mods、日志）。调用方负责二次确认。"""
+    """Remove the whole instance folder (saves, mods, logs included). Callers must confirm first."""
     d = Paths.instances / name
     if not d.is_dir():
-        raise FileNotFoundError(f"实例 {name} 不存在")
+        raise FileNotFoundError(f"Instance {name} does not exist")
     shutil.rmtree(d)
     return d
 
 
 def clone(src: str, name: str | None = None) -> Path:
-    """复制实例：存档、mods、config、日志、instance.json 一起拷。
+    """Copy an instance: saves, mods, config, logs and instance.json travel together.
 
-    name 省略时自动 <src>-copy / -copy2；复制后把配置里的 name 改成新目录名，
-    版本指向保持不变（assets / libraries 本来就是全局共享，不会重下）。
+    name defaults to <src>-copy / -copy2; after copying, the config name is set to the
+    new folder, while the version pointer stays (assets / libraries are shared globally,
+    so nothing is re-downloaded).
     """
     s = Paths.instances / src
     if not s.is_dir():
-        raise FileNotFoundError(f"实例 {src} 不存在")
+        raise FileNotFoundError(f"Instance {src} does not exist")
     if name is not None:
         target = _check_name(name)
         if (Paths.instances / target).exists():
-            raise FileExistsError(f"实例 {target} 已存在")
+            raise FileExistsError(f"Instance {target} already exists")
     else:
         target = _unique_copy_name(src)
     shutil.copytree(s, Paths.instances / target, symlinks=False)
     ver = version_of(src)
     if not ver:
-        raise RuntimeError(f"实例 {src} 的 instance.json 缺少 version，先 "
-                           f"wmcl instance set {src} --version <版本id> 修好再复制")
+        raise RuntimeError(f"Instance {src} instance.json has no version; fix it with "
+                           f"wmcl instance set {src} --version <version id> before copying")
     data = load(target) or {}
     data["version"] = ver
     data["name"] = target
@@ -183,16 +187,16 @@ def clone(src: str, name: str | None = None) -> Path:
 
 
 def rename(old: str, new: str) -> Path:
-    """实例改名：目录名和 instance.json 的 name 一起改，version 显式写死。"""
+    """Rename an instance: folder and instance.json name move together, version stays explicit."""
     s = Paths.instances / old
     if not s.is_dir():
-        raise FileNotFoundError(f"实例 {old} 不存在")
+        raise FileNotFoundError(f"Instance {old} does not exist")
     target = _check_name(new)
     if target == old:
-        raise ValueError("新旧名字一样")
+        raise ValueError("Old and new names are the same")
     dst = Paths.instances / target
     if dst.exists():
-        raise FileExistsError(f"实例 {target} 已存在")
+        raise FileExistsError(f"Instance {target} already exists")
     ver = version_of(old)                 # 必须在 rename 之前算
     s.rename(dst)
     data = load(target) or {}
@@ -207,10 +211,11 @@ def rename(old: str, new: str) -> Path:
 
 
 def resolve(target: str) -> tuple[str, str, dict]:
-    """把「实例目录名」或「已装版本 id」解析成 (实例目录名, 版本 id, 配置)。
+    """Resolve an instance folder name or installed version id into (folder, version id, config).
 
-    有 instance.json 就只看它的 version（缺失就是错误，不拿目录名猜）；
-    没有配置文件当成直接启动了同名版本，目录名即版本 id。
+    With instance.json, only its version counts (missing is an error, no guessing from
+    the folder name); without a config file, launching a same-named version is assumed
+    and the folder name is the version id.
     """
     if path(target).exists():
         data = load(target)
@@ -223,7 +228,7 @@ def version_of(target: str) -> str:
 
 
 def list_all() -> list[dict]:
-    """所有实例，按目录名排序。"""
+    """All instances, sorted by folder name."""
     out: list[dict] = []
     if not Paths.instances.exists():
         return out
@@ -241,7 +246,7 @@ def list_all() -> list[dict]:
 
 
 def merged(settings: dict, target: str) -> dict:
-    """全局配置 + 实例覆盖。实例里写了的键就用实例的（空值视为没写）。"""
+    """Global config plus instance overrides; keys present in the instance win (empty counts as absent)."""
     name, _version, inst = resolve(target)
     cfg = dict(settings)
     cfg["env"] = dict(settings.get("env") or {})

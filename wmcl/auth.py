@@ -1,23 +1,29 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""微软正版登录（OAuth 2.0 设备码流程）→ Xbox Live → Minecraft Services。
+"""Microsoft sign-in (OAuth 2.0 device code flow) -> Xbox Live -> Minecraft Services.
 
-设备码流程不需要本地回调端口、不需要打开浏览器，纯终端/原生 Wayland 下最省事。
+The device code flow needs no local callback port and no browser window; it is
+the least painful path in a plain terminal or on native Wayland.
 
-client_id 有三个来源，优先级从高到低：--client-id、WMCL_CLIENT_ID 环境变量、
-wmcl/_cid.py 里混淆内置的值（必须是你自己注册、已通过 Minecraft AppID 审核的
-Azure 应用；不读取任何第三方启动器的 id）。内置值只做混淆，不是秘密保管——
-详见该文件的说明。
+client_id has three sources, highest priority first: --client-id, the
+WMCL_CLIENT_ID environment variable, and the obfuscated built-in value in
+wmcl/_cid.py (which must be your own Azure app, approved for the Minecraft
+AppID whitelist; no third-party launcher ids are read). The built-in value is
+obfuscated, not secret -- see that file for details.
 
-未审批的 client_id 会在最后一步被挡：api.minecraftservices.com/authentication/login_with_xbox
-返回 403 "Invalid app registration"。
+An unapproved client_id is rejected at the last step:
+api.minecraftservices.com/authentication/login_with_xbox returns 403
+"Invalid app registration".
 
-账号文件（accounts.json）只存令牌本身，不存 client_id：刷新令牌天然与签发它的应用
-绑定，把 id 写下来既误导又留痕；续期时按 --client-id / 环境变量 / 内置值重新解析。
+accounts.json stores only the tokens, never the client_id: a refresh token is
+bound to the app that issued it, so writing the id down is misleading and
+leaves a trace; renewal resolves it again from --client-id / env / built-in.
 
-令牌策略（v1.3）：
-    Minecraft access_token 缓存 24h，留 300s 余量；命中就直接用，不碰微软接口。
-    过期才用 refresh_token 换新 MS 令牌，再走 XBL → XSTS → login_with_xbox。
+Token policy (v1.3):
+    Minecraft access_token cached for 24h with a 300s margin; a hit is used
+    as-is without touching Microsoft endpoints.
+    Only when expired, use refresh_token for a new MS token, then
+    XBL -> XSTS -> login_with_xbox.
 """
 from __future__ import annotations
 
@@ -61,13 +67,14 @@ class AuthError(RuntimeError):
 
 
 class MissingClientId(AuthError):
-    """没有可用的 client_id：不是错误配置，是还没申请 AppID。"""
+    """No usable client_id: not a misconfiguration, just the AppID not applied for yet."""
 
 
 def resolve_client_id(explicit: str | None = None) -> tuple[str, str]:
-    """返回 (client_id, 来源)。来源只有 "arg" 与 "env"。
+    """Return (client_id, source). Source is only "arg" or "env".
 
-    没有内置 id，也不借别的启动器的 id：那属于绕过应用身份，会被审核直接判掉。
+    No built-in id, and no borrowing another launcher's id: that is app-identity
+    bypass and would be rejected outright in review.
     """
     cid = (explicit or "").strip()
     if cid:
@@ -83,12 +90,12 @@ def resolve_client_id(explicit: str | None = None) -> tuple[str, str]:
     if builtin:
         return builtin, "builtin"
     raise MissingClientId(
-        "没有可用的 client_id：内置值还没填（contrib/embed_client_id.py），"
-        "也没给参数或环境变量。\n"
-        f"  1) 注册 Azure 应用（公共客户端 + 个人微软账户，允许 public client flows）\n"
-        f"  2) 到 {APPID_SUBMIT} 提交 AppID 审核\n"
-        f"  3) 通过后 export {CLIENT_ID_ENV}=<你的 client_id>，或 --client-id 传进来\n"
-        f"  参考：{APPID_HELP}"
+        "No usable client_id: the built-in value is empty (contrib/embed_client_id.py),"
+        "and neither a flag nor the environment provided one.\n"
+        f"  1) register an Azure app (public client + personal Microsoft account, allow public client flows)\n"
+        f"  2) submit an AppID request at {APPID_SUBMIT}\n"
+        f"  3) once approved, export {CLIENT_ID_ENV}=<your client_id>, or pass --client-id\n"
+        f"  reference: {APPID_HELP}"
     )
 
 
@@ -134,7 +141,7 @@ _OPEN_HOSTS = ("microsoft.com", "microsoftonline.com", "live.com")
 
 
 def _safe_open(url: str) -> bool:
-    """只接受微软自家 https 地址：设备码响应是从网上拿的，不能直接当命令执行。"""
+    """Only accept Microsoft's own https hosts: the device code response comes off the network and must never run as a command."""
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError:
@@ -146,7 +153,7 @@ def _safe_open(url: str) -> bool:
 
 
 def open_browser(url: str) -> bool:
-    """用系统默认浏览器打开；失败返回 False，不抛异常（登录还得继续）。"""
+    """Open the system default browser; returns False on failure instead of raising (sign-in must continue)."""
     if not _safe_open(url):
         return False
     if sys.platform == "darwin":
@@ -172,7 +179,7 @@ def open_browser(url: str) -> bool:
 
 
 def copy_to_clipboard(text: str) -> bool:
-    """把设备码放进剪贴板，省得用户手抄 8 位码；没有可用工具就返回 False。"""
+    """Put the device code on the clipboard so nobody retypes eight characters; False when no tool is available."""
     if not text:
         return False
     if sys.platform == "darwin":
@@ -203,7 +210,7 @@ def request_device_code(client_id: str) -> dict:
 
 def poll_device_token(client_id: str, device_code: str, interval: int,
                       expires_in: int, out=print) -> dict:
-    """阻塞轮询，直到用户完成授权或超时。"""
+    """Block and poll until the user finishes authorizing or the code expires."""
     deadline = time.time() + expires_in
     wait = max(1, interval)
     while time.time() < deadline:
@@ -227,12 +234,12 @@ def poll_device_token(client_id: str, device_code: str, interval: int,
                 except (TypeError, ValueError):        # HTTP-date 之类的格式，退回默认
                     delay = 30
                 wait = max(wait, delay)
-                out(f"  被限流（429），等 {delay} 秒再试…")
+                out(f"  rate limited (429), retrying in {delay}s...")
                 continue
             if code in ("expired_token", "authorization_declined", "bad_verification_code"):
-                raise AuthError("授权已过期或被拒绝，请重新登录") from None
+                raise AuthError("Authorization expired or was denied; sign in again") from None
             raise
-    raise AuthError("等待授权超时，请重新登录")
+    raise AuthError("Timed out waiting for authorization; sign in again")
 
 
 def refresh_tokens(client_id: str, refresh_token: str) -> dict:
@@ -260,11 +267,11 @@ def _ms_to_xbl(ms_token: str) -> tuple[str, str]:
 
 
 _XSTS_HINTS = {
-    "2148916233": "该微软账号还没有 Xbox 档案，先去 xbox.com 登录一次创建",
-    "2148916235": "所在地区不受 Xbox Live 支持（部分网络环境也会触发，换个网络试试）",
-    "2148916236": "该账号需要成人验证",
-    "2148916237": "该账号需要成人验证",
-    "2148916238": "未成年账号需要由家庭组中的成年人先授权",
+    "2148916233": "This Microsoft account has no Xbox profile yet; sign in once at xbox.com to create one",
+    "2148916235": "Your region is not supported by Xbox Live (some networks trigger it too; try another network)",
+    "2148916236": "This account requires adult verification",
+    "2148916237": "This account requires adult verification",
+    "2148916238": "A minor account needs consent from an adult in the family group first",
 }
 
 
@@ -295,31 +302,31 @@ def _xsts_to_mc(uhs: str, xsts_token: str) -> tuple[str, int]:
         msg = str(payload.get("errorMessage") or payload.get("error") or "")
         if getattr(exc, "status", 0) == 429:
             raise AuthError(
-                "Minecraft 登录接口被限流（429）。这不是 client_id 的配额，是出口 IP 请求太密；"
-                "等 1~2 分钟再登，别连着重试。") from None
+                "Minecraft sign-in is rate limited (429). This is not a client_id quota but too many "
+                "requests from this exit IP; wait 1-2 minutes, do not retry in a row.") from None
         if getattr(exc, "status", None) == 403 and (
                 "app registration" in msg.lower() or not msg):
             raise AuthError(
-                "Minecraft 拒绝了登录（403）。这多半不是账号问题，而是 client_id 没进 "
-                "Minecraft 的 AppID 白名单：自建 Azure 应用即使 OAuth / Xbox Live / XSTS "
-                "全部成功，login_with_xbox 仍会被拒。\n"
-                f"  → 换成已通过审核的 id（内置值或 --client-id / {CLIENT_ID_ENV}）；\n"
-                f"  → 想长期用自己的应用，去 {APPID_HELP} 提交 AppID 申请，通过后才放行。"
+                "Minecraft rejected sign-in (403). This is usually not the account but the client_id "
+                "missing from Minecraft's AppID whitelist: a self-registered Azure app can pass "
+                "OAuth / Xbox Live / XSTS and still be refused by login_with_xbox.\n"
+                f"  -> switch to an approved id (built-in, or --client-id / {CLIENT_ID_ENV});\n"
+                f"  -> to keep your own app long-term, apply for AppID at {APPID_HELP} and wait."
             ) from None
         raise
     if "access_token" not in data:
-        raise AuthError(f"换取 Minecraft 令牌失败：{data}")
+        raise AuthError(f"Failed to exchange for a Minecraft token: {data}")
     return data["access_token"], int(data.get("expires_in", 86400))
 
 
 def ErrForProfile(code: int) -> AuthError:
-    """档案接口的 HTTP 错误，带 status 方便上层区分「令牌无效」和「网络问题」。"""
+    """HTTP error from the profile endpoint, carrying status so callers can tell "invalid token" from "network trouble"."""
     if code == 401:
-        err = AuthError("Minecraft 令牌无效，请重新登录")
+        err = AuthError("Minecraft token invalid; sign in again")
     elif code == 404:
-        err = AuthError("这个账号没有购买 Minecraft Java 版")
+        err = AuthError("This account does not own Minecraft Java Edition")
     else:
-        err = AuthError(f"获取档案失败：HTTP {code}")
+        err = AuthError(f"Profile request failed: HTTP {code}")
     err.status = code
     return err
 
@@ -349,7 +356,7 @@ VERIFY_WINDOW = 12 * 3600          # 已验证结果的默认有效期；setting
 
 
 def _machine_id() -> str:
-    """机器标识：换机器后签名自动失效，拷走 accounts.json 也没用。"""
+    """Machine identity: after a machine change signatures break; copying accounts.json out is useless."""
     for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
         try:
             v = Path(path).read_text("utf-8").strip()
@@ -383,7 +390,7 @@ def _sign_key() -> bytes:
 
 
 def _sign(account: dict) -> str:
-    """把 uuid、令牌指纹、验证时间一起签：任何一项被改，签名都对不上。"""
+    """Sign uuid, token fingerprint and verification time together: change any one and the signature fails."""
     msg = "|".join([(account.get("uuid") or "").lower(),
                     (account.get("access_token") or "")[:32],
                     str(int(account.get("verified_at") or 0))])
@@ -391,7 +398,7 @@ def _sign(account: dict) -> str:
 
 
 def verified_at(account: dict) -> int:
-    """签名有效时返回上次验证时间，否则 0（= 从没验过 / 被改过 / 换了机器）。"""
+    """Return the last verification time when the signature holds, else 0 (never verified / tampered / other machine)."""
     sig = account.get("verify_sig") or ""
     at = int(account.get("verified_at") or 0)
     if not sig or at <= 0:
@@ -400,7 +407,7 @@ def verified_at(account: dict) -> int:
 
 
 def verification(account: dict, window: int = VERIFY_WINDOW) -> str:
-    """"verified"（窗口内）/ "stale"（验过但过期）/ "none"（没验过或被改过）。"""
+    """"verified" (inside window) / "stale" (verified but expired) / "none" (never verified or tampered)."""
     at = verified_at(account)
     if not at:
         return "none"
@@ -408,46 +415,47 @@ def verification(account: dict, window: int = VERIFY_WINDOW) -> str:
 
 
 def verify_account(account: dict, *, force: bool = False, out=print) -> tuple[dict, str]:
-    """问一次 /minecraft/profile，确认令牌与 uuid 是同一套；成功写回签名缓存。
+    """Ask /minecraft/profile once to confirm token and uuid belong together; on success write the signature cache.
 
-    返回 (account, state)，state ∈ {"verified", "fresh", "offline"}。
-    401/403 直接拒（令牌伪造或已吊销），uuid 对不上也拒。
-    纯网络故障不否决：本地令牌还没过期就用缓存启动，状态记 "offline"（界面标未校验）。
+    Returns (account, state), state in {"verified", "fresh", "offline"}.
+    401/403 rejects outright (forged or revoked token), a uuid mismatch rejects too.
+    Pure network failure does not veto: if the local token is still valid, launch with the
+    cache and mark "offline" (UI shows unverified).
     """
     if not force and verification(account) == "verified":
         return account, "verified"
 
     token = (account.get("access_token") or "").strip()
     if not token:
-        raise AuthError("账号没有令牌，请重新 `wmcl login`")
+        raise AuthError("Account has no token; run `wmcl login` again")
 
     try:
         prof = _profile(token)
     except AuthError as exc:
         if getattr(exc, "status", 0) in (401, 403):
             raise AuthError(
-                "令牌被服务端拒绝：accounts.json 里的令牌无效或已吊销，"
-                "手改文件不会通过验证。请重新 `wmcl login`。") from None
+                "Token rejected by the server: the token in accounts.json is invalid or revoked; "
+                "hand-editing the file will never pass. Run `wmcl login` again.") from None
         if token_remaining(account) > 0:
             return account, "offline"
         raise
     except OSError:                      # 断网 / DNS / 超时
         if token_remaining(account) > 0:
             return account, "offline"
-        raise AuthError("网络不可用，令牌又已过期，无法校验也无法续期") from None
+        raise AuthError("Network unavailable and the token already expired; cannot verify or renew") from None
 
     got = (prof.get("id") or "").replace("-", "").lower()
     want = (account.get("uuid") or "").replace("-", "").lower()
     if got != want:
         raise AuthError(
-            "uuid 与令牌不匹配：这个令牌不是这个账号的，或 accounts.json 被改过。\n"
-            "  → 请重新 `wmcl login`")
+            "uuid does not match the token: this token belongs to another account, or accounts.json was edited.\n"
+            "  -> run `wmcl login` again")
 
     account = dict(account)
     account["verified_at"] = int(time.time())
     account["verify_sig"] = _sign(account)      # 必须先落 verified_at 再签
     upsert(account, make_active=False)
-    out("  账号已通过服务端校验")
+    out("  account verified by the server")
     return account, "fresh"
 
 
@@ -503,7 +511,7 @@ def remove(uuid: str) -> None:
 def set_active(uuid: str) -> None:
     data = load_store()
     if not any(a["uuid"] == uuid for a in data["accounts"]):
-        raise AuthError("没有这个账号")
+        raise AuthError("No such account")
     data["active"] = uuid
     save_store(data)
 
@@ -517,26 +525,27 @@ def active_account() -> dict | None:
 
 
 def token_remaining(account: dict) -> int:
-    """MC 令牌还剩多少秒（负数表示已过期）。"""
+    """Seconds left on the MC token (negative means expired)."""
     return int(account.get("expires_at", 0) - time.time())
 
 
 def token_state(account: dict) -> str:
-    """给 `wmcl accounts` / 界面用的一行状态：是否验过 + 缓存剩余时间。"""
+    """One-line state for `wmcl accounts` / the UI: verified or not, plus cache time left."""
     st = verification(account)
-    tag = {"verified": "已验证", "stale": "需重验", "none": "未校验"}[st]
+    tag = {"verified": "verified", "stale": "stale", "none": "unchecked"}[st]
     rem = token_remaining(account)
     if rem <= 0:
-        return f"{tag} · 已过期，下次启动会用 refresh_token 续期"
+        return f"{tag} · expired; the next launch renews with refresh_token"
     if rem > 3600:
-        return f"{tag} · 缓存有效，剩 {rem // 3600}h{(rem % 3600) // 60}m"
-    return f"{tag} · 缓存有效，剩 {max(rem, 0) // 60}m"
+        return f"{tag} · cache valid, {rem // 3600}h{(rem % 3600) // 60}m left"
+    return f"{tag} · cache valid, {max(rem, 0) // 60}m left"
 
 
 def ensure_fresh(account: dict, out=print) -> dict:
-    """缓存优先：令牌够新就直接用；否则 refresh → XBL → XSTS → MC，并写回。
+    """Cache first: reuse the token when fresh; otherwise refresh -> XBL -> XSTS -> MC and write back.
 
-    刷新失败但本地令牌还没过期时，降级用缓存令牌（离线可玩的容错）。
+    When renewal fails but the local token is still valid, fall back to the cached token
+    (offline tolerance).
     """
     token = account.get("access_token") or ""
     remaining = token_remaining(account)
@@ -553,16 +562,16 @@ def ensure_fresh(account: dict, out=print) -> dict:
         client_id, _source = resolve_client_id()   # env > 内置；账号里不再保存这个值
     except MissingClientId:
         if token and remaining > 0:
-            out("  [warn] 没有可用的 client_id，先用本地缓存令牌启动")
+            out("  [warn] no usable client_id; launching with the cached token")
             return account
-        raise AuthError("没有可用的 client_id，令牌过期后无法续期，请重新 `wmcl login`") from None
+        raise AuthError("No usable client_id; the token cannot be renewed once it expires -- run `wmcl login` again") from None
     if not account.get("refresh_token"):
         if token and remaining > 0:
-            out("  [warn] 没有 refresh_token，缓存令牌过期后需重新 wmcl login")
+            out("  [warn] no refresh_token; the cached token cannot be renewed after it expires")
             return account
-        raise AuthError("令牌已过期且没有 refresh_token，请重新登录")
+        raise AuthError("Token expired and there is no refresh_token; sign in again")
 
-    out("  刷新 Microsoft 令牌…")
+    out("  refreshing Microsoft token...")
     try:
         tok = refresh_tokens(client_id, account["refresh_token"])
         ms_token = tok["access_token"]
@@ -572,13 +581,13 @@ def ensure_fresh(account: dict, out=print) -> dict:
         profile = _profile(mc_token)
     except AuthError as exc:
         if token and remaining > 0:
-            out(f"  [warn] 续期失败（{exc}），先用本地缓存令牌启动")
+            out(f"  [warn] renewal failed ({exc}); launching with the cached token")
             return account
         if ((getattr(exc, "payload", {}) or {}).get("error") == "invalid_grant"):
             raise AuthError(
-                "这个令牌不是用当前 client_id 签发的（refresh_token 只认签发它的应用）。\n"
-                f"  → 把当时用的 id 放进 {CLIENT_ID_ENV} 或内置位再试；\n"
-                "  → 或者直接用当前 id 重跑 `wmcl login`。"
+                "This token was not issued for the current client_id (a refresh_token only works with the app that issued it).\n"
+                f"  -> put the id used back then into {CLIENT_ID_ENV} or the built-in slot and retry;\n"
+                "  -> or simply run `wmcl login` again with the current id."
             ) from None
         raise
 
@@ -601,8 +610,8 @@ def ensure_fresh(account: dict, out=print) -> dict:
 
 def login(client_id: str, out=print) -> dict:
     if not client_id:
-        raise MissingClientId("缺少 client_id，见 `wmcl login --help`")
-    out(f"  使用 client_id {client_id[:8]}…（公共客户端，设备码流程）")
+        raise MissingClientId("Missing client_id; see `wmcl login --help`")
+    out(f"  using client_id {client_id[:8]}... (public client, device code flow)")
     dc = request_device_code(client_id)
     uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
     code = dc.get("user_code") or ""
@@ -610,22 +619,22 @@ def login(client_id: str, out=print) -> dict:
     copied = copy_to_clipboard(code)
     out("")
     if opened:
-        out("  已用默认浏览器打开授权页。")
+        out("  opened the authorization page in your default browser.")
     else:
-        out(f"  1) 浏览器打开：{uri}")
+        out(f"  1) open in a browser: {uri}")
     if copied:
-        out(f"  2) 代码已复制到剪贴板，直接粘贴：{code}")
+        out(f"  2) code copied to the clipboard, paste it in: {code}")
     else:
-        out(f"  2) 输入代码：  {code}")
+        out(f"  2) enter the code: {code}")
     out("")
-    out("  登录后会自动继续，别关终端…")
+    out("  sign-in continues automatically once authorized; keep this terminal open...")
     tok = poll_device_token(client_id, dc["device_code"],
                            int(dc.get("interval", 5)), int(dc.get("expires_in", 900)), out)
 
-    out("  验证 Xbox Live…")
+    out("  verifying Xbox Live...")
     xbl, uhs = _ms_to_xbl(tok["access_token"])
     xsts, xsts_uhs = _xbl_to_xsts(xbl)
-    out("  换取 Minecraft 令牌…")
+    out("  exchanging for a Minecraft token...")
     mc_token, expires_in = _xsts_to_mc(xsts_uhs or uhs, xsts)
     profile = _profile(mc_token)
 
@@ -642,6 +651,6 @@ def login(client_id: str, out=print) -> dict:
     }
     account["verify_sig"] = _sign(account)
     upsert(account)
-    out(f"  登录成功：{account['name']}（{account['uuid']}）")
-    out(f"  MC 令牌有效 {expires_in // 3600}h，期间启动不再访问微软接口")
+    out(f"  signed in: {account['name']} ({account['uuid']})")
+    out(f"  MC token valid for {expires_in // 3600}h; launches won't touch Microsoft endpoints until then")
     return account

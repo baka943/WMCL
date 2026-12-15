@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""崩溃日志摘要：把 latest.log / crash-reports 里真正有用的几十行挑出来。"""
+"""Crash summary: pull the few dozen useful lines out of latest.log / crash-reports."""
 from __future__ import annotations
 
 import re
@@ -14,21 +14,21 @@ BAD, OK = "✖ ", "✅ "
 # (正则, 解释)
 HINTS = [
     (r"java\.lang\.OutOfMemoryError|Java heap space",
-     "内存不足：把 memory_max 调大（8G 机器别超过 4096），或减少模组/关掉浏览器"),
+     "Out of memory: raise memory_max (on an 8G machine stay <= 4096), or drop mods / close browsers"),
     (r"Incompatible mod set|incompatible mods",
-     "模组组合不兼容：看下面的 requires / missing 行，通常是某个模组要的版本不对"),
+     "Incompatible mod set: check the requires / missing lines below; usually one mod wants another version"),
     (r"Missing or unsupported mandatory dependencies",
-     "缺少前置模组：按提示把 requires 里的模组装上"),
+     "Missing dependencies: install the mods named in requires"),
     (r"Duplicate mods|duplicate mod",
-     "同一个模组装了两份：删掉重复的那个 jar"),
+     "The same mod installed twice: delete the duplicate jar"),
     (r"java\.lang\.ClassNotFoundException|NoClassDefFoundError",
-     "缺类：多半是加载器/库不匹配，或者用了需要更高 Java 的模组"),
+     "Missing class: usually a loader/library mismatch, or a mod needing a newer Java"),
     (r"Unsupported class file major version",
-     "Java 版本太新：换回该 MC 版本要求的 JDK"),
+     "Java too new: switch back to the JDK this MC version asks for"),
     (r"Pixel format not accelerated|GLFW error|Failed to create window",
-     "图形初始化失败：检查 SDL_VIDEO_DRIVER=wayland、MESA_LOADER_DRIVER_OVERRIDE=crocus"),
+     "Graphics init failed: check SDL_VIDEO_DRIVER=wayland, MESA_LOADER_DRIVER_OVERRIDE=crocus"),
     (r"Unsupported OS|EXCEPTION_ACCESS_VIOLATION",
-     "JVM 层崩溃：先去掉自定义 JVM 参数（尤其 -XX 和 -Dorg.lwjgl）再试"),
+     "JVM-level crash: remove custom JVM args first (especially -XX and -Dorg.lwjgl) and retry"),
 ]
 
 NOISE = re.compile(r"^\s*(at |\.\.\. \d+ more|#\s*\d+\s+pc|$)")
@@ -39,7 +39,7 @@ def _newest(paths: list[Path]) -> Path | None:
 
 
 def find_log(vid: str | None) -> tuple[Path | None, str]:
-    """返回 (文件, 'crash'|'log')；没指定实例就从所有实例里找最新的。"""
+    """Return (file, 'crash'|'log'); with no instance, pick the newest across all instances."""
     if vid:
         vids = [instance_cfg.resolve(vid)[0]]
     elif Paths.instances.exists():
@@ -62,12 +62,12 @@ def find_log(vid: str | None) -> tuple[Path | None, str]:
 def summarize(path: Path, kind: str, full: bool = False) -> int:
     text = path.read_text("utf-8", "replace")
     lines = text.splitlines()
-    print(f"日志：{path}（{len(lines)} 行）\n")
+    print(f"log: {path} ({len(lines)} lines)\n")
 
     if kind == "crash":
         for i, line in enumerate(lines):
             if line.startswith("Description:"):
-                print("  崩溃描述：" + line.split(":", 1)[1].strip())
+                print("  crash description: " + line.split(":", 1)[1].strip())
                 break
 
     hits: list[str] = []
@@ -75,7 +75,7 @@ def summarize(path: Path, kind: str, full: bool = False) -> int:
         if re.search(pat, text, re.I):
             hits.append(f"  {BAD}{hint}")
     if hits:
-        print("可能原因：")
+        print("possible causes:")
         print("\n".join(dict.fromkeys(hits)))
         print()
 
@@ -93,17 +93,17 @@ def summarize(path: Path, kind: str, full: bool = False) -> int:
            and not NOISE.match(l)]
     key = list(dict.fromkeys(key))[:12]
     if key:
-        print("关键行：")
+        print("key lines:")
         for line in key:
             print("  " + line[:160])
         print()
 
-    print("末尾 15 行：")
+    print("last 15 lines:")
     for line in lines[-15:]:
         print("  " + line[:160])
 
     if full:
-        print("\n----- 原始内容 -----")
+        print("\n----- raw content -----")
         print(text)
     return 0
 
@@ -112,7 +112,7 @@ def run(vid: str | None, full: bool = False) -> int:
     path, kind = find_log(vid)
     if not path:
         where = f"instances/{vid}/" if vid else "instances/"
-        print(f"没找到日志：{where}logs/latest.log 或 crash-reports/crash-*.txt")
-        print("先启动一次，崩了再来。")
+        print(f"no log found: {where}logs/latest.log or crash-reports/crash-*.txt")
+        print("launch once, crash, and come back.")
         return 2
     return summarize(path, kind, full)

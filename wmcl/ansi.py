@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""极简终端绘制：自己拼 ANSI 转义序列，不管终端能力库。
+"""Minimal terminal drawing: ANSI escapes hand-built, no capability library.
 
-- 不用 curses / terminfo，类 Unix 终端（foot、kitty、alacritty、xterm）通用
-- 内置屏幕缓冲，刷新时按行做差异比较，只重写变化的片段
-- 宽字符（中文/emoji）按两列计算：一个 cell 放字符，下一格标记为占位
-- 原始模式读键，自带方向键/翻页/Home/End 解析和 UTF-8 输入
+- No curses / terminfo; works on Unix terminals (foot, kitty, alacritty, xterm)
+- Built-in screen buffer; flush diffs by row and rewrites only changed spans
+- Wide characters (CJK / emoji) count as two columns: one cell holds the glyph,
+  the next is marked as occupied
+- Raw-mode key reading with arrow / page / Home / End parsing and UTF-8 input
 
-设计参照 btop / EzTerm 那种“把终端当画布”的思路：库只提供定位、颜色、
-清屏，布局和组件全部交给调用方。
+In the spirit of btop / EzTerm treating the terminal as a canvas: the library
+provides positioning, color and clearing; layout and widgets belong to callers.
 """
 from __future__ import annotations
 
@@ -40,7 +41,7 @@ _ATTR_CODES = ((BOLD, 1), (DIM, 2), (REVERSE, 7), (UNDERLINE, 4))
 
 
 def color_depth() -> str:
-    """true / 256 / 16。只影响调色板取值，不影响布局。"""
+    """true / 256 / 16. Affects palette lookups only, never layout."""
     if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
         return "true"
     if "256" in os.environ.get("TERM", ""):
@@ -48,10 +49,11 @@ def color_depth() -> str:
     return "16"
 
 
-"""真彩色样式表。style 的高 8 位存表号，低 4 位仍然是属性位。
+"""True-color style table. The top 8 bits of a style hold the table index, the low 4 stay attribute bits.
 
-像素头像每个字符格都要一对 (前景, 背景) 的 RGB，直接用 24 位色，
-终端不支持 24 位时降级成 256 色立方近似。表按内容去重，避免重复拼转义串。
+Each avatar cell needs a (foreground, background) RGB pair, so 24-bit color is used
+directly and degrades to a 256-color cube approximation when the terminal cannot do
+24-bit. The table is deduplicated by content, so escape strings are never rebuilt.
 """
 _RGB_CODE: list[str] = []
 _RGB_INDEX: dict[tuple, int] = {}
@@ -72,7 +74,7 @@ def _q256(rgb: tuple[int, int, int]) -> int:
 def rgb(fg_rgb: tuple[int, int, int] | None = None,
         bg_rgb: tuple[int, int, int] | None = None,
         extra: int = 0) -> int:
-    """把 (前景色, 背景色) 编成一个 style 整数。"""
+    """Pack (foreground, background) into one style integer."""
     attr = extra & 0x0F
     key = (fg_rgb, bg_rgb, attr)
     idx = _RGB_INDEX.get(key)
@@ -157,10 +159,11 @@ LABEL = 0
 
 
 def set_palette(roles: dict | None = None) -> dict:
-    """换一套颜色。roles 里缺的角色沿用内置值；传 None 恢复内置主题。
+    """Swap to another palette. Roles missing from `roles` keep built-ins; None restores the built-in theme.
 
-    256 色/真彩色用 RGB 走 rgb()，真彩色以下由 rgb() 自己降级；
-    只有 16 色终端才退回索引色（索引色没法表达任意颜色）。
+    256-color / truecolor go through rgb() with RGB, rgb() degrades on its own below
+    truecolor; only 16-color terminals fall back to indexed colors (indexed colors cannot
+    express arbitrary colors).
     """
     global _ROLES, TITLE, OK, WARN, ERR, MUTED, LABEL
     _ROLES = dict(DEFAULT_ROLES)
@@ -198,7 +201,7 @@ def dwidth(s: str) -> int:
 
 
 def clip(s: str, width: int) -> str:
-    """按显示宽度截断，不补齐。"""
+    """Truncate to display width, no padding."""
     out, w = [], 0
     for ch in s:
         cw = char_width(ch)
@@ -210,10 +213,11 @@ def clip(s: str, width: int) -> str:
 
 
 def tail_fit(s: str, width: int) -> str:
-    """显示字符串的尾部：超宽时裁掉开头补一个 …，让插入点始终落在可见区里。
+    """The tail of a string: on overflow drop the head and prefix one ... so the cursor stays visible.
 
-    单行输入框不能用 fit()——它是取头截断，打长名字时光标跑到右边界，
-    屏幕上却还在显示开头几个字，看起来像「光标和文字分家了」。
+    A single-line input cannot use fit() -- that truncates the head, so typing a long
+    name runs the cursor to the right edge while the screen still shows the first
+    characters, looking like the cursor and the text have parted ways.
     """
     if width <= 0:
         return ""
@@ -230,10 +234,11 @@ def tail_fit(s: str, width: int) -> str:
 
 
 def crop_around(s: str, cur: int, width: int) -> tuple[str, int]:
-    """把字符串以「字符索引 cur 处的插入点」为中心裁进 width 列。
+    """Crop a string into width columns around the insert point at character index cur.
 
-    返回 (可见串, 插入点在可见串里的显示列)。插入点永远落在 [0, width-1]，
-    中间插入时光标不会跑出框外，也不会出现「一个字在框里、光标在框外」。
+    Returns (visible string, display column of the insert point). The insert point always
+    lands in [0, width-1]: inserting mid-string never pushes the cursor out of the box, and
+    never leaves one glyph inside while the cursor sits outside.
     """
     if width <= 0:
         return "", 0
@@ -250,7 +255,7 @@ def crop_around(s: str, cur: int, width: int) -> tuple[str, int]:
 
 
 def fit(s: str, width: int) -> str:
-    """按显示宽度截断并补齐空格。"""
+    """Truncate to display width and pad with spaces."""
     out, w = [], 0
     for ch in s:
         cw = char_width(ch)
@@ -262,7 +267,7 @@ def fit(s: str, width: int) -> str:
 
 
 def wrap(s: str, width: int) -> list[str]:
-    """按显示宽度折行，用于详情里的长路径。"""
+    """Wrap by display width, for long paths in details."""
     if width <= 0:
         return [s]
     lines, cur, w = [], [], 0
@@ -307,7 +312,7 @@ def flush() -> None:
 
 # ---------------------------------------------------------------- 终端
 class Term:
-    """原始模式 + 备屏切换 + 读键。"""
+    """Raw mode + alternate screen + key reading."""
 
     def __init__(self) -> None:
         self.fd = sys.stdin.fileno()
@@ -325,9 +330,10 @@ class Term:
         flush()
 
     def leave(self, clear: bool = False) -> None:
-        """退出 TUI。clear=True 时顺手擦掉主屏（游戏日志不会糊在提示符上面）。
+        """Leave the TUI. clear=True wipes the main screen too (game logs should not sit above the prompt).
 
-        只发 2J 不发 3J：可视区擦干净，往上滚仍能翻到子进程的原日志。
+        Only 2J, never 3J: the visible area is cleared while scrolling back still finds
+        the child process original log.
         """
         write("\x1b[?25h")
         if self._alt:
@@ -341,7 +347,7 @@ class Term:
             self._orig = None
 
     def suspend(self) -> None:
-        """把终端还给子进程（安装/启动/体检）。"""
+        """Hand the terminal to a child process (install / launch / doctor)."""
         write("\x1b[?25h")
         if self._alt:
             write("\x1b[?1049l")
@@ -360,7 +366,7 @@ class Term:
 
     # ---- 尺寸
     def size(self) -> tuple[int, int]:
-        """返回 (宽, 高)，单位是字符列/行。"""
+        """Return (width, height) in character columns and rows."""
         try:
             size = os.get_terminal_size(self.fd)
         except OSError:
@@ -373,7 +379,7 @@ class Term:
         flush()
 
     def cursor_shape(self, shape: int) -> None:
-        """DECSCUSR：0=终端默认，1=方块，5=闪烁竖线，6=常亮竖线。不支持的终端会忽略。"""
+        """DECSCUSR: 0=terminal default, 1=block, 5=blinking bar, 6=steady bar. Terminals may ignore it."""
         write(f"\x1b[{shape} q")
         flush()
 
@@ -434,7 +440,7 @@ class Term:
 
 # ---------------------------------------------------------------- 屏幕
 class Screen:
-    """字符缓冲 + 差异刷新。draw 前 clear()，画完 flush()。"""
+    """Character buffer with diff flushing. clear() before draw, flush() after."""
 
     def __init__(self, term: Term) -> None:
         self.term = term
@@ -461,10 +467,11 @@ class Screen:
 
     # ---- 绘制原语
     def _blank_glyph(self, row: list, x: int) -> None:
-        """把 x 覆盖到的那个字形整块清掉。
+        """Erase the whole glyph that x overlaps.
 
-        宽字符占两格（头格是字符，右半格是 None）。只改半格会在屏幕上留下
-        半个汉字的残影，所以覆盖前先按“字形”整块抹白。
+        Wide characters occupy two cells (the head holds the glyph, the right cell is None).
+        Overwriting half of it leaves half a CJK glyph behind, so erase by glyph before
+        writing the new content.
         """
         if x < 0 or x >= self.w:
             return
@@ -516,10 +523,11 @@ class Screen:
         self.put(x, y + h - 1, "└" + "─" * (w - 2) + "┘", style)
 
     def _normalize_row(self, row: list) -> None:
-        """把残缺的字形补成空格：孤立的右半格、缺了右半格的宽字符都算坏格。
+        """Fill broken glyphs with spaces: lone right halves and wide glyphs missing their right cell.
 
-        差异刷新只写“变了的格”，坏格会被当成“不用画”而跳过，屏幕上原来那一半
-        就留在原地 —— 越改越长、越改越花就是这么来的。
+        Diff flushing only writes "cells that changed", so broken cells are skipped as
+        "nothing to draw" and the old half stays on screen -- that is how lines grow longer
+        and messier over time.
         """
         for x in range(self.w):
             cell = row[x]
@@ -532,7 +540,7 @@ class Screen:
                     row[x] = (" ", 0)
 
     def invalidate(self) -> None:
-        """丢掉上一帧，下次 flush 全量重画（子进程返回、尺寸变化后用）。"""
+        """Drop the previous frame; the next flush redraws everything (after a child returns or a resize)."""
         self._prev = None
 
     # ---- 刷新

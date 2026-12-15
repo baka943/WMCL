@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""启动：classpath 组装、natives 解压、参数占位符替换、进程环境。
+"""Launch: classpath assembly, natives unpacking, placeholder substitution, process env.
 
-唯一入口是 build_command()，内部按四步走：
-    1. 解析版本（沿 inheritsFrom 展平）
-    2. 组 classpath、解 natives、找客户端 jar
-    3. 填 ${...} 占位符（认证字段在 _auth_values 里统一校验）
-    4. 拼 jvm / game 参数，最后附上进程环境
+The only entry is build_command(), which runs four steps:
+    1. resolve the version (flatten inheritsFrom)
+    2. build classpath, unpack natives, locate the client jar
+    3. fill ${...} placeholders (auth fields are validated in _auth_values)
+    4. assemble jvm / game args and attach the process env
 """
 from __future__ import annotations
 
@@ -27,12 +27,12 @@ PLACEHOLDER = re.compile(r"\$\{([^}]+)\}")
 
 
 def detect_java(settings: dict, version: dict | None = None, downloader=None) -> Path:
-    """兼容旧调用：按版本要求挑 Java，缺了会自动下载。"""
+    """Back-compat wrapper: pick Java per version requirement, downloading when missing."""
     return ensure_java(settings, version, downloader)
 
 
 def _collect_libraries(version: dict) -> tuple[list[str], list[str]]:
-    """返回 (classpath 条目, natives jar 列表)。"""
+    """Return (classpath entries, native jars)."""
     cp, natives = [], []
     for lib in libraries_for(version):
         art = (lib.get("downloads") or {}).get("artifact")
@@ -80,10 +80,10 @@ def build_command(vid: str, meta, settings: dict, *,
                   extra_env: dict | None = None,
                   width: int | None = None, height: int | None = None,
                   account: dict | None = None) -> tuple[list[str], dict, Path]:
-    """拼出 java 命令行、进程环境和工作目录。
+    """Build the java command line, process env and working directory.
 
-    vid 可以是实例目录名，也可以直接是版本 id（旧行为）。
-    流程固定为：解析版本 → 组装 classpath/natives → 填占位符 → 拼 jvm/game 参数。
+    vid may be an instance folder or a version id (legacy behaviour).
+    Fixed flow: resolve version -> classpath/natives -> placeholders -> jvm/game args.
     """
     inst_dir, ver_id, _inst = instance_cfg.resolve(vid)
     settings = instance_cfg.merged(settings, inst_dir)   # 实例级覆盖全局
@@ -120,10 +120,11 @@ def build_command(vid: str, meta, settings: dict, *,
 
 
 def _client_jar(version: dict, ver_id: str) -> Path | None:
-    """客户端主 jar：自己版本有就用，否则沿 inheritsFrom 找父版本。
+    """Client main jar: use our own version's when present, else walk inheritsFrom.
 
-    NeoForge/Forge 的 mainClass 是 BootstrapLauncher，游戏本体由 libraries 里
-    打过补丁的 jar 提供；原版 jar 若同时进 classpath 会造成重复类，所以这类不找 jar。
+    NeoForge/Forge set mainClass to BootstrapLauncher and the game itself comes from
+    patched jars in libraries; adding the vanilla jar to the classpath would duplicate
+    classes, so we skip it for those.
     """
     if "bootstraplauncher" in (version.get("mainClass") or "").lower():
         return None
@@ -139,10 +140,10 @@ def _client_jar(version: dict, ver_id: str) -> Path | None:
 
 
 def _require_files(cp: list[str]) -> None:
-    """库文件缺一个就拒绝启动——报第一个名字，剩下的靠下载命令补。"""
+    """Refuse to launch when a library is missing -- report the first name; the install command fills the rest."""
     missing = [c for c in cp if not Path(c).exists()]
     if missing:
-        raise RuntimeError(f"{len(missing)} 个库文件缺失，请先安装：{Path(missing[0]).name}")
+        raise RuntimeError(f"{len(missing)} libraries missing; install first: {Path(missing[0]).name}")
 
 
 def _memory_flags(settings: dict) -> list[str]:
@@ -151,19 +152,20 @@ def _memory_flags(settings: dict) -> list[str]:
 
 
 def _auth_values(account: dict | None) -> dict[str, str]:
-    """账号 → 认证占位符。
+    """Account -> auth placeholders.
 
-    只允许带着「已验证过所有权的账号」启动：没有令牌直接拒绝，
-    不存在把 settings 里的 username/uuid 拼一个 legacy 身份发出去的路径。
+    Only an account whose ownership has been verified may launch: no token is
+    refused outright, and there is no path that forges a legacy identity from
+    settings username/uuid.
     """
     token = str((account or {}).get("access_token") or "").strip()
     if not token or token == "0":
         raise RuntimeError(
-            "拒绝启动：没有有效的 Minecraft 账号令牌。"
-            "本启动器只支持微软账号登录（wmcl login），不提供离线身份启动。")
+            "Refusing to launch: no valid Minecraft account token. "
+            "This launcher only supports Microsoft sign-in (wmcl login); no offline identity launch.")
     uuid = (account.get("uuid") or "").replace("-", "")
     if len(uuid) != 32:
-        raise RuntimeError("拒绝启动：账号缺少有效的 Minecraft UUID，请重新 wmcl login")
+        raise RuntimeError("Refusing to launch: the account has no valid Minecraft UUID; run wmcl login again")
     return {
         "auth_player_name": account.get("name") or "Player",
         "auth_uuid": uuid,
@@ -177,7 +179,7 @@ def _auth_values(account: dict | None) -> dict[str, str]:
 def _placeholders(ver_id: str, version: dict, settings: dict, account: dict | None, *,
                   width, height, cp: list[str], natives_dir: Path,
                   game_dir: Path) -> dict[str, str]:
-    """版本 JSON 里 ${...} 的取值表。认证字段在这里统一过一遍，别在别处拼。"""
+    """Lookup table for ${...} in the version json; auth fields are normalized here only."""
     asset_index = ((version.get("assetIndex") or {}).get("id")
                    or version.get("assets") or ver_id)
     return {
@@ -202,14 +204,14 @@ def _placeholders(ver_id: str, version: dict, settings: dict, account: dict | No
 
 
 def _substituter(values: dict[str, str]):
-    """把 ${name} 换成 values 里的值；不认识的占位符原样留着，方便排查。"""
+    """Replace ${name} with values; unknown placeholders stay verbatim for debugging."""
     def sub(text: str) -> str:
         return PLACEHOLDER.sub(lambda m: values.get(m.group(1), m.group(0)), text)
     return sub
 
 
 def _version_jvm_args(version: dict, values: dict[str, str]) -> list[str]:
-    """版本 JSON 自带的 jvm 参数，去掉它的 -cp 及其值（classpath 由本程序统一生成）。"""
+    """JVM args from the version json with -cp and its value removed (classpath is ours)."""
     sub = _substituter(values)
     raw = [sub(a) for a in version.get("arguments", {}).get("jvm", [])
            if isinstance(a, str)]
@@ -228,7 +230,7 @@ def _version_jvm_args(version: dict, values: dict[str, str]) -> list[str]:
 
 
 def _game_args(version: dict, values: dict[str, str], features: dict) -> list[str]:
-    """游戏参数：新格式走 arguments.game（带 rules），1.6~1.12 走 minecraftArguments。"""
+    """Game args: new format via arguments.game (with rules), 1.6-1.12 via minecraftArguments."""
     sub = _substituter(values)
     if "arguments" not in version:
         return [sub(a) for a in version.get("minecraftArguments", "").split() if a]
@@ -249,7 +251,7 @@ def _game_args(version: dict, values: dict[str, str], features: dict) -> list[st
 
 
 def _env(settings: dict, extra_env: dict | None) -> dict[str, str]:
-    """进程环境：继承当前 → 全局 env → 实例 env → 调用方临时覆盖。"""
+    """Process env: current -> global env -> instance env -> caller overrides."""
     env = os.environ.copy()
     env.update({k: str(v) for k, v in (settings.get("env") or {}).items()})
     env.update({k: str(v) for k, v in (extra_env or {}).items()})
@@ -258,5 +260,5 @@ def _env(settings: dict, extra_env: dict | None) -> dict[str, str]:
 
 def launch(vid: str, meta, settings: dict, **kw) -> int:
     cmd, env, cwd = build_command(vid, meta, settings, **kw)
-    print("启动：", " ".join(cmd[:6]), "…")
+    print("launch:", " ".join(cmd[:6]), "...")
     return subprocess.call(cmd, env=env, cwd=cwd)

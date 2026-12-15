@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""JDK 供给：按版本要求挑 Java，缺了自动下载到 runtime/jdk-<major>。
+"""JDK supply: pick Java per version requirement; download to runtime/jdk-<major> when missing.
 
-规则：
-1. settings.java_path 指定了就用它（用户意志优先，不再校验）
-2. runtime/jdk-<major>/bin/java 存在就用（之前下过的）
-3. 系统里的 java 版本够就用（JAVA_HOME / PATH）
-4. 都不满足 → 从 Adoptium 镜像下对应大版本 JDK
+Rules:
+1. settings.java_path wins when set (user intent first, no further checks)
+2. runtime/jdk-<major>/bin/java is used when present (downloaded earlier)
+3. a system java new enough is used (JAVA_HOME / PATH)
+4. none of the above -> download the matching major from the Adoptium mirror
 """
 from __future__ import annotations
 
@@ -32,16 +32,17 @@ ADOPTIUM_API = ("https://api.adoptium.net/v3/binary/latest/{major}/ga/linux/{arc
 
 
 def required_major(version: dict) -> int:
-    """版本 json 里写的 javaVersion.majorVersion；老版本没有就按 8 算。"""
+    """javaVersion.majorVersion from the version json; older versions without it count as 8."""
     jv = version.get("javaVersion") or {}
     return int(jv.get("majorVersion") or 8)
 
 
 def user_java_path(raw: str | Path) -> Path:
-    """settings/instance 里的 java_path：展开 ~；给的是 JDK 根目录就补 /bin/java。
+    """java_path from settings/instance: expands ~; a JDK root gets /bin/java appended.
 
-    以前直接 Path(raw) 用，写 "~/jdk-25/bin/java" 会因不展开 ~ 判成「不存在」，
-    写 "~/jdk-25" 会把目录当可执行文件传进命令行——两种都很容易踩。
+    Previously Path(raw) was used directly: "~/jdk-25/bin/java" was judged missing
+    because ~ was not expanded, and "~/jdk-25" passed a directory as the executable --
+    both are easy traps.
     """
     p = Path(os.path.expanduser(str(raw).strip()))
     if p.is_dir():
@@ -78,7 +79,7 @@ def _system_candidates() -> list[Path]:
 
 
 def _pool_candidates(major: int | None = None) -> list[Path]:
-    """runtime/jdk-* 里已经放好的 Java。"""
+    """Java already provisioned under runtime/jdk-*."""
     out = []
     if not Paths.runtime.exists():
         return out
@@ -97,7 +98,7 @@ def _pool_candidates(major: int | None = None) -> list[Path]:
 
 
 def _pick_version(major: int) -> str:
-    """从镜像目录页里挑该大版本下最新的 tar.gz。"""
+    """Pick the newest tar.gz for that major from the mirror directory page."""
     import urllib.request
     pat = re.compile(
         rf"OpenJDK{major}U-jdk_{ARCH}_linux_hotspot_([0-9._]+)\.tar\.gz")
@@ -119,7 +120,7 @@ def _pick_version(major: int) -> str:
 
 
 def provision(major: int, downloader=None, progress=None) -> Path:
-    """下载并解压 JDK 到 runtime/jdk-<major>，返回 java 路径。"""
+    """Download and unpack a JDK into runtime/jdk-<major>; returns the java path."""
     Paths.ensure()
     target = Paths.runtime / f"jdk-{major}"
     exe = target / "bin" / "java"
@@ -127,7 +128,7 @@ def provision(major: int, downloader=None, progress=None) -> Path:
         return exe
 
     url = _pick_version(major)
-    print(f"  本地没有 Java {major}，从镜像下载：{url.split('/')[2]}")
+    print(f"  no local Java {major}, downloading from mirror: {url.split('/')[2]}")
     if downloader is None:
         from .net import Downloader
         downloader = Downloader(mirror=False, workers=1)
@@ -136,12 +137,12 @@ def provision(major: int, downloader=None, progress=None) -> Path:
     archive = tmp / "jdk.tar.gz"
     try:
         downloader.download_range(url, archive, progress)
-        print("  解压 JDK…")
+        print("  unpacking JDK...")
         with tarfile.open(archive, "r:gz") as tf:
             tf.extractall(tmp / "x")
         inner = [p for p in (tmp / "x").iterdir() if p.is_dir()]
         if not inner:
-            raise RuntimeError("JDK 压缩包结构异常")
+            raise RuntimeError("unexpected JDK archive layout")
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
         shutil.move(str(inner[0]), str(target))
@@ -149,14 +150,14 @@ def provision(major: int, downloader=None, progress=None) -> Path:
         shutil.rmtree(tmp, ignore_errors=True)
 
     if not exe.exists():
-        raise RuntimeError(f"JDK {major} 安装后找不到 {exe}")
-    print(f"  JDK {major} 就绪：{target}")
+        raise RuntimeError(f"JDK {major}: {exe} not found after install")
+    print(f"  JDK {major} ready: {target}")
     return exe
 
 
 def ensure_java(settings: dict, version: dict | None = None, downloader=None,
                 progress=None) -> Path:
-    """返回可用的 java。version 给出时就按它要求的 major 挑。"""
+    """Return a usable java; when version is given, pick the major it requires."""
     need = required_major(version) if version else None
 
     # 1) 用户显式指定
@@ -164,10 +165,10 @@ def ensure_java(settings: dict, version: dict | None = None, downloader=None,
         p = user_java_path(settings["java_path"])
         if p.exists():
             if need and java_major(p) and java_major(p) < need:
-                print(f"[warn] 指定的 Java 是 {java_major(p)}，该版本需要 {need}，"
-                      f"建议清空 settings.json 的 java_path 让启动器自动下载")
+                print(f"[warn] the given Java is {java_major(p)}, this version needs {need};"
+                      f" clear settings.json java_path and let the launcher download one")
             return p
-        print(f"[warn] settings.json 里的 java_path 不存在：{p}，改为自动探测")
+        print(f"[warn] java_path in settings.json does not exist: {p}; falling back to auto-detect")
 
     if need:
         # 2) 本地 JDK 池

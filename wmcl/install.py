@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""安装：原版（client jar / libraries / assets），以及共用的库下载逻辑。"""
+"""Install: vanilla (client jar / libraries / assets) plus the shared library downloader."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ from .rules import libraries_for
 
 
 def _nl() -> None:
-    """进度条是 \\r 原地刷的，收尾要显式补换行，不然统计行会粘上去。"""
+    """The progress bar redraws in place with \\r; wrap up with an explicit newline or stats glue onto it."""
     import sys
     if sys.stdout.isatty():
         print(flush=True)
@@ -34,7 +34,7 @@ def _os_key() -> str:
 
 
 def natives_key(lib: dict) -> str | None:
-    """老版本在 natives 字段里写平台 classifier（如 natives-linux）；没有就返回 None。"""
+    """Old versions name a platform classifier under natives (e.g. natives-linux); None when absent."""
     nat = lib.get("natives") or {}
     if not nat:
         return None
@@ -46,11 +46,12 @@ def natives_key(lib: dict) -> str | None:
 
 
 def _lib_tasks(lib: dict, skip: set[str] | None = None) -> list[Task]:
-    """把一条 library 转成下载任务。
+    """Turn one library entry into download tasks.
 
-    普通库用 downloads.artifact；老版本（lwjgl 2 / jinput）的本地运行库
-    只放在 downloads.classifiers 里，没有 artifact，必须按平台单独下，
-    否则会拼出一个根本不存在的无 classifier 地址（1.12.2 的 jinput-platform 404）。
+    Regular libraries use downloads.artifact; old versions (lwjgl 2 / jinput)
+    keep their native only in downloads.classifiers with no artifact, so it must
+    be fetched per platform -- otherwise we build a classifier-less URL that does
+    not exist (jinput-platform 404 on 1.12.2).
     """
     out: list[Task] = []
     dl = lib.get("downloads") or {}
@@ -92,13 +93,13 @@ def install_libraries(version: dict, dl: Downloader, skip: set[str] | None = Non
         seen.add(str(t.dest))
         uniq.append(t)
     total = sum(t.size or 0 for t in uniq)
-    print(f"  库文件 {len(uniq)} 个 / {human(total)}，开始下载…")
+    print(f"  libraries: {len(uniq)} files / {human(total)}, downloading...")
     t0 = time.time()
     dl.download_many(uniq, "libraries", progress)
     _nl()
     dt = max(1e-6, time.time() - t0)
-    print(f"  库文件完成：{dt:.0f}s（{human(total / dt)}/s，"
-          f"峰值并发 {dl.stats.get('peak_workers', 0)}）")
+    print(f"  libraries done: {dt:.0f}s ({human(total / dt)}/s, "
+          f"peak concurrency {dl.stats.get('peak_workers', 0)})")
 
 
 # ---------------------------------------------------------------- 资源文件
@@ -107,7 +108,7 @@ PACKAGE_SHA1 = re.compile(r"/v1/packages/([0-9a-f]{40})/")
 
 
 def _load_asset_index(version: dict, dl: Downloader, refetch: bool = False) -> dict:
-    """读资源索引；没有/要求重拉时联网取，并用 URL 里的 sha1 校验（防镜像缓存过期）。"""
+    """Read the asset index; fetch it when missing or forced, verifying the URL sha1 (stale mirror caches)."""
     idx_meta = version["assetIndex"]
     idx_id = idx_meta["id"]
     idx_path = Paths.assets / "indexes" / f"{idx_id}.json"
@@ -123,7 +124,7 @@ def _load_asset_index(version: dict, dl: Downloader, refetch: bool = False) -> d
 
 
 def _asset_tasks(index: dict, names: list[str] | None = None) -> tuple[list[Task], int, int]:
-    """索引 → 下载任务。按 hash 去重（同一个对象常被好几个名字引用）。"""
+    """Index -> download tasks, deduplicated by hash (one object is often referenced under several names)."""
     objects = index["objects"]
     want = (objects.items() if names is None
             else ((n, objects[n]) for n in names if n in objects))
@@ -151,17 +152,17 @@ def _asset_tasks(index: dict, names: list[str] | None = None) -> tuple[list[Task
 
 
 def install_assets(version: dict, dl: Downloader, progress=None) -> None:
-    """下载资源对象。单个对象缺失不再让整个安装失败（缺一个音效不该拦住启动）。"""
+    """Download asset objects. A missing object no longer fails the whole install (one lost sound should not block launch)."""
     if not version.get("assetIndex"):
         return
     if os.environ.get("WMCL_SKIP_ASSETS"):  # 调试/CI 时可跳过巨大的资源包
-        print("  跳过资源文件（WMCL_SKIP_ASSETS）")
+        print("  skipping assets (WMCL_SKIP_ASSETS)")
         return
 
     index = _load_asset_index(version, dl)
-    print(f"  资源索引 {version['assetIndex']['id']}：{len(index['objects'])} 个对象")
+    print(f"  asset index {version['assetIndex']['id']}: {len(index['objects'])} objects")
     tasks, skipped, total = _asset_tasks(index)
-    print(f"  资源文件 {len(tasks)} 个待下载 / {human(total)}（已有 {skipped} 个，跳过）")
+    print(f"  assets: {len(tasks)} to download / {human(total)} ({skipped} already present, skipped)")
     if not tasks:
         return
 
@@ -172,7 +173,7 @@ def install_assets(version: dict, dl: Downloader, progress=None) -> None:
         _nl()
         failed = [t for t, _ in dl.failed]
         names = [t.name for t in failed if t.name]
-        print(f"  [warn] {len(failed)} 个资源下载失败：{exc}")
+        print(f"  [warn] {len(failed)} asset downloads failed: {exc}")
         # 常见原因：本地索引缓存是旧的（镜像曾给过过期副本），里面留着服务器上根本
         # 不存在的 hash。删缓存、按 URL 里的 sha1 重拉一遍，只补下真实存在的条目。
         try:
@@ -180,38 +181,39 @@ def install_assets(version: dict, dl: Downloader, progress=None) -> None:
             real = [n for n in names if n in fresh["objects"]]
             ghost = [n for n in names if n not in fresh["objects"]]
             if ghost:
-                print(f"  [warn] 索引已刷新，{len(ghost)} 个条目在官方索引里不存在，忽略："
+                print(f"  [warn] index refreshed, {len(ghost)} entries absent from the official index, ignored:"
                       + "、".join(ghost[:3]))
             dl.failed = []
             if real:
                 retry, _, _ = _asset_tasks(fresh, real)
                 if retry:
-                    print(f"  重新拉索引后补下 {len(retry)} 个…")
+                    print(f"  retrying {len(retry)} objects after index refresh...")
                     dl.download_many(retry, "assets", progress)
         except Exception as exc2:
-            print(f"  [warn] 重拉索引失败：{exc2}")
+            print(f"  [warn] index refresh failed: {exc2}")
         still = [t for t, _ in dl.failed]
         if still:
             for t in still[:5]:
-                print(f"  [warn] 缺失：{t.name or t.dest.name}（{t.sha1}）")
-            print(f"  [warn] 共 {len(still)} 个对象缺失，游戏仍可启动，"
-                  "缺的可能显示为紫黑方块或没声音。")
+                print(f"  [warn] missing: {t.name or t.dest.name} ({t.sha1})")
+            print(f"  [warn] {len(still)} objects missing; the game still launches,"
+                  " but they may show as purple-black blocks or be silent.")
 
     _nl()
     dt = max(1e-6, time.time() - t0)
     peak = dl.stats.get("peak_workers", 0)
     rate = human(total / dt) + "/s" if total else "-"
-    print(f"  资源下载完成：{human(total)} / {dt:.0f}s（{rate}，峰值并发 {peak}）")
+    print(f"  assets done: {human(total)} / {dt:.0f}s ({rate}, peak concurrency {peak})")
 
 
 # ---------------------------------------------------------------- 原版
 
 def install_vanilla(vid: str, dl: Downloader, meta, progress=None,
                     make_instance: bool = True) -> dict:
-    """安装原版：json + client jar + libraries + assets。返回展平后的版本描述。
+    """Install vanilla: json + client jar + libraries + assets. Returns the flattened version.
 
-    make_instance=False 时只装版本文件、不建实例：装 Fabric/NeoForge 时原版只是
-    它继承的底座，建出实例来就会在列表里多一个用不上的「1.21.1」。
+    With make_instance=False only version files are installed, no instance: when
+    installing Fabric/NeoForge the vanilla part is just the base it inherits from,
+    and creating an instance would add an unused "1.21.1" to the list.
     """
     Paths.ensure()
     version = meta.resolve(vid)
@@ -222,7 +224,7 @@ def install_vanilla(vid: str, dl: Downloader, meta, progress=None,
     jar = vdir / f"{vid}.jar"
     downloads = version.get("downloads", {}).get("client")
     if downloads and not jar.exists():
-        print(f"下载客户端 jar：{vid}")
+        print(f"downloading client jar: {vid}")
         dl.download(Task(url=EP["client_jar"].format(id=vid), dest=jar,
                          sha1=downloads.get("sha1"), size=downloads.get("size")))
     # 2) libraries
@@ -232,9 +234,9 @@ def install_vanilla(vid: str, dl: Downloader, meta, progress=None,
     # 4) 确保版本 json 落盘（供启动器读取）
     vdir.joinpath(f"{vid}.json").write_text(
         json.dumps(meta.version_json(vid), ensure_ascii=False), "utf-8")
-    print(f"原版 {vid} 安装完成："
+    print(f"vanilla {vid} installed:"
           f"{human(sum(p.stat().st_size for p in vdir.rglob('*') if p.is_file()))}")
     # 5) 实例配置：instances/<vid>/instance.json
     if make_instance:
-        print(f"实例配置：{instance.ensure(vid)}")
+        print(f"instance config: {instance.ensure(vid)}")
     return version

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""版本元数据：原版 / Fabric / NeoForge 列表，以及 inheritsFrom 的递归解析。
+"""Version metadata: vanilla / Fabric / NeoForge lists and recursive inheritsFrom resolution.
 
-版本清单（version_manifest_v2.json）有几百 KB，冷启动拉一次要一两秒。
-这里做三级缓存：内存 → 磁盘 → 网络，磁盘那份过期了也先用，由调用方决定
-要不要在后台刷新，这样「按 N」永远不用等网络。
+The version manifest (version_manifest_v2.json) is a few hundred KB and a cold
+fetch takes a second or two. Cache levels: memory -> disk -> network. A stale disk
+copy is still used first and the caller decides whether to refresh in the background,
+so pressing N never waits on the network.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ CACHE_MAX_AGE = 30 * 86400    # 超过 30 天就当没有：别推荐半年前�
 
 
 def _cache_path() -> Path:
-    """清单缓存落在 WMCL_HOME/cache/，跟账号库同一个根。"""
+    """The manifest cache lives in WMCL_HOME/cache/, same root as the account store."""
     return Paths.root / "cache" / "manifest.json"
 
 
@@ -37,10 +38,10 @@ class Meta:
 
     # ---------------------------------------------------------- 原版
     def manifest(self) -> dict:
-        """版本清单：内存 → 磁盘 → 网络，只有最后一级会卡住。
+        """Version manifest: memory -> disk -> network; only the last level blocks.
 
-        磁盘过期（>CACHE_TTL）也先返回，标记 stale；要不要刷新交给调用方，
-        这样界面永远不用为了按 N 等网络。
+        An expired disk copy (>CACHE_TTL) is still returned and marked stale; whether
+        to refresh is up to the caller, so the UI never waits on the network for N.
         """
         if self._manifest is not None:
             return self._manifest
@@ -55,13 +56,13 @@ class Meta:
             return self._fetch()
 
     def refresh_manifest(self) -> dict:
-        """强制联网拉一次并写盘；失败就报给调用方，旧数据仍然可用。"""
+        """Force one network fetch and write to disk; failure is reported, old data still works."""
         with self._lock:
             return self._fetch()
 
     @property
     def stale(self) -> bool:
-        """手上的清单是不是已经过期（该在后台刷一次）。"""
+        """Whether the manifest in hand is stale (a background refresh is due)."""
         return self._stale
 
     @property
@@ -77,7 +78,7 @@ class Meta:
         return data
 
     def _read_cache(self) -> tuple[dict | None, float]:
-        """返回 (清单, 缓存年龄秒)。读不动或太旧都当没有。"""
+        """Return (manifest, cache age seconds). Unreadable or too old counts as missing."""
         path = _cache_path()
         try:
             age = time.time() - path.stat().st_mtime
@@ -94,7 +95,7 @@ class Meta:
         return data, age
 
     def _write_cache(self, data: dict) -> None:
-        """原子写：先落 .tmp 再 replace，断电不会留半截 JSON。"""
+        """Atomic write: .tmp then replace, so a power cut leaves no half JSON."""
         path = _cache_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +120,7 @@ class Meta:
         return out
 
     def version_json(self, vid: str) -> dict:
-        """拿某个版本的 json，并缓存到本地 versions/<id>/<id>.json。"""
+        """Fetch a version json and cache it to versions/<id>/<id>.json."""
         cache = Paths.versions / vid / f"{vid}.json"
         if cache.exists():
             try:
@@ -139,11 +140,11 @@ class Meta:
         return data
 
     def resolve(self, vid: str, _depth: int = 0) -> dict:
-        """展平 inheritsFrom 链。"""
+        """Flatten the inheritsFrom chain."""
         if vid in self._cache:
             return self._cache[vid]
         if _depth > 6:
-            raise RuntimeError(f"inheritsFrom 过深：{vid}")
+            raise RuntimeError(f"inheritsFrom chain too deep: {vid}")
         data = self.version_json(vid)
         parent_id = data.get("inheritsFrom")
         if parent_id:

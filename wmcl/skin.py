@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""玩家皮肤 → 像素头像。
+"""Player skin -> pixel avatar.
 
-只取正脸 8×8（含帽子/外层叠加），用半块字符 ▀ 渲染成 8 列 × 4 行：
-一个字符格上半个像素用前景色、下半格用背景色，纵向分辨率翻倍。
+Only the front face 8x8 (hat layer included) is used, drawn with half-block glyphs
+into 8 columns x 4 rows: the upper half of a cell is the foreground color, the lower
+half the background, doubling vertical resolution.
 
-取皮肤要走两条网络：
-1. sessionserver.mojang.com/session/minecraft/profile/<uuid> → textures 属性（base64）
-2. 里面的 SKIN url → 64×64 PNG
+Fetching a skin takes two network calls:
+1. sessionserver.mojang.com/session/minecraft/profile/<uuid> -> textures property (base64)
+2. the SKIN url inside -> 64x64 PNG
 
-两者都落盘缓存在 <数据目录>/cache 下，第二次启动完全离线。
-拿不到就退回按 uuid 哈希生成的纯色块，界面不会因为没网而卡住。
+Both are cached on disk under <data>/cache, so later launches are fully offline.
+When fetching fails, fall back to a solid color derived from the uuid; the UI never
+blocks on the network.
 """
 from __future__ import annotations
 
@@ -54,7 +56,7 @@ def _get(url: str) -> bytes:
 
 # ---------------------------------------------------------------- 皮肤地址
 def skin_url(uuid: str) -> str | None:
-    """查 textures，返回 SKIN 的直链；网络或解析失败返回 None。"""
+    """Look up textures and return the SKIN URL; None on network or parse failure."""
     key = undashed(uuid)
     if not key or len(key) != 32:
         return None
@@ -82,7 +84,7 @@ def skin_url(uuid: str) -> str | None:
 
 
 def skin_bytes(uuid: str) -> bytes | None:
-    """皮肤 PNG 原始字节，带磁盘缓存。"""
+    """Raw skin PNG bytes, with a disk cache."""
     key = undashed(uuid)
     cache = _cache_dir() / f"skin-{key}.png"
     if cache.is_file() and cache.stat().st_size > 0:
@@ -109,9 +111,9 @@ def skin_bytes(uuid: str) -> bytes | None:
 
 # ---------------------------------------------------------------- PNG
 def decode_png(data: bytes) -> tuple[int, int, list[list[tuple[int, int, int, int]]]]:
-    """极简 8 位非隔行 PNG 解码 → (宽, 高, 每行 RGBA 列表)。"""
+    """Minimal 8-bit non-interlaced PNG decoder -> (width, height, per-row RGBA lists)."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError("不是 PNG")
+        raise ValueError("not a PNG")
     pos, idat = 8, bytearray()
     w = h = depth = ctype = interlace = 0
     palette = b""
@@ -131,7 +133,7 @@ def decode_png(data: bytes) -> tuple[int, int, list[list[tuple[int, int, int, in
 
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
     if depth != 8 or interlace or not channels or not w or not h:
-        raise ValueError("只支持 8 位非隔行 PNG")
+        raise ValueError("only 8-bit non-interlaced PNG is supported")
 
     raw = zlib.decompress(bytes(idat))
     stride = w * channels
@@ -162,7 +164,7 @@ def decode_png(data: bytes) -> tuple[int, int, list[list[tuple[int, int, int, in
                 pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
                 line[i] = (line[i] + pred) & 0xFF
         elif ftype != 0:
-            raise ValueError(f"未知滤波类型 {ftype}")
+            raise ValueError(f"unknown filter type {ftype}")
 
         row: list[tuple[int, int, int, int]] = []
         for x in range(w):
@@ -184,7 +186,7 @@ def decode_png(data: bytes) -> tuple[int, int, list[list[tuple[int, int, int, in
 
 
 def head_pixels(uuid: str) -> list[list[tuple[int, int, int]]] | None:
-    """正脸 8×8 的 RGB 网格，外层（帽子）alpha>0 时覆盖。"""
+    """Front-face 8x8 RGB grid; the hat layer overrides where alpha > 0."""
     data = skin_bytes(uuid)
     if not data:
         return None
@@ -211,7 +213,7 @@ def head_pixels(uuid: str) -> list[list[tuple[int, int, int]]] | None:
 # ---------------------------------------------------------------- 渲染
 def avatar_cells(pixels: list[list[tuple[int, int, int]]] | None,
                  uuid: str = "") -> list[list[tuple[tuple[int, int, int], tuple[int, int, int]]]]:
-    """8×8 像素 → 8 列 × 4 行的 (上半像素, 下半像素)。"""
+    """8x8 pixels -> 8 columns x 4 rows of (top pixel, bottom pixel)."""
     if not pixels:
         pixels = _fallback(uuid)
     cells = []
@@ -226,7 +228,7 @@ def avatar_cells(pixels: list[list[tuple[int, int, int]]] | None,
 
 
 def checker_pixels() -> list[list[tuple[int, int, int]]]:
-    """紫黑棋盘：左上/右下深紫，右上/左下浅粉，8×8 像素。"""
+    """Purple-black checkerboard: deep purple top-left/bottom-right, light pink elsewhere, 8x8."""
     grid = []
     for yy in range(8):
         grid.append([CHECKER_DARK if ((xx // 4) + (yy // 4)) % 2 == 0 else CHECKER_LIGHT
@@ -235,12 +237,12 @@ def checker_pixels() -> list[list[tuple[int, int, int]]]:
 
 
 def offline_cells() -> list:
-    """离线账号固定头像（8 列 × 4 行）。"""
+    """The fixed offline avatar (8 columns x 4 rows)."""
     return avatar_cells(checker_pixels())
 
 
 def _fallback(uuid: str) -> list[list[tuple[int, int, int]]]:
-    """没网/没皮肤时的占位：按 uuid 出个稳定配色的小人。"""
+    """Placeholder without network/skin: a stable colored face derived from the uuid."""
     seed = hashlib.sha256(undashed(uuid or "offline").encode()).digest()
     hair = (60 + seed[0] % 60, 40 + seed[1] % 50, 40 + seed[2] % 50)
     skin = (232, 200, 170)

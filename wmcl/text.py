@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""界面文案：只有英文。
+"""UI copy: English only.
 
-以前这里是 ZH / EN 两张表加运行时语言检测（LANG、settings.json 的 lang），
-删掉了：界面不再有第二种语言。保留 key 表只是为了让文案集中在一处、
-改一句话不用全仓库搜字符串，也方便布局按最长文案估算宽度。
+This used to hold ZH / EN tables plus runtime language detection (LANG,
+settings.json lang). Both are gone: the UI has one language. The key table stays so
+copy lives in one place, changing a sentence needs no repo-wide search, and layout can
+estimate widths from the longest string.
 
-全英文还带来一个好处：UI 文案都是半角，宽度可数，`fit`/`clip` 只用来
-处理用户数据（实例名可能是中文）。
+English-only also made widths countable: UI copy is all half-width, so fit/clip only
+matters for user data (instance names may be CJK).
 """
 from __future__ import annotations
 
@@ -34,14 +35,19 @@ T: dict[str, str] = {
     "act.edit": "Edit {name}",
     "act.edit_settings": "Edit global settings.json",
     "act.globals": "globals",
+    "act.back": "back",
+    "act.follow": "follow",
     "act.launch": "Launch {name}",
     "act.launch_short": "launch",
+    "act.log": "log",
     "act.login": "Sign in with Microsoft",
     "act.login_short": "login",
     "act.mods": "Mods",
+    "act.page": "page",
     "act.new": "new",
     "act.quit": "quit",
     "act.rename": "rename",
+    "act.scroll": "scroll",
     "act.select": "select",
     "act.toggle": "on/off",
     # ---- confirm
@@ -125,7 +131,12 @@ T: dict[str, str] = {
     "msg.doctor": "Doctor: {name}",
     "msg.exit_code": "exit {rc}, press q to return…",
     "msg.fetching_versions": "Fetching version list…",
+    "log.empty": "No output yet",
+    "log.exit": "exit {rc}",
+    "log.running": "run {s}",
+    "log.title": "Game log",
     "msg.game_exit": "game exited ({rc})",
+    "msg.game_running": "A game is still running",
     "msg.installed": "Installed {name}",
     "msg.installing": "Installing {what}…",
     "msg.mod_toggled": "{act}: {name}",
@@ -196,12 +207,12 @@ T: dict[str, str] = {
 }
 
 def t(key: str) -> str:
-    """取文案。key 拼错时原样返回，界面上看不出问题——所以有 test_text 兜底校验。"""
+    """Look up a string. A misspelled key returns itself; test_text guards the table against that."""
     return T.get(key, key)
 
 
 def tf(key: str, **kw) -> str:
-    """带占位符的文案：tf("msg.installed", name="x")。缺参不抛，原样返回。"""
+    """String with placeholders: tf("msg.installed", name="x"). Missing args do not raise, the raw string comes back."""
     try:
         return T.get(key, key).format(**kw)
     except (KeyError, IndexError, ValueError):

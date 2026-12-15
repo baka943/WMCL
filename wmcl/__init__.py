@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""WMCL —— 第三方 Minecraft: Java Edition 启动器内核。
+"""WMCL -- third-party Minecraft: Java Edition launcher core.
 
-BMCLAPI 优先、原生 Wayland、实例级 JVM 参数、微软正版登录。
+BMCLAPI first, native Wayland, per-instance JVM args, Microsoft sign-in.
 """
 
-__version__ = "1.20.0"
+__version__ = "1.22.0"
 
 from .config import Paths, load_settings, save_settings  # noqa: F401
 from .meta import Meta  # noqa: F401

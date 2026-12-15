@@ -1,26 +1,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""WMCL 终端界面：自绘 ANSI 三栏布局（不依赖 curses）。
+"""WMCL terminal UI: self-drawn ANSI three-column layout (no curses).
 
-布局（btop 风格，三块带标题的框）
-    ╭ 用户 ──────────╮ ╭ 实例 ──────╮ ╭ 配置 ─────────╮
-    │ ▀▀▀▀▀▀▀▀        │ │ ▸ 生存服   │ │ 版本 / 内存 …  │
-    │ Steve           │ │   测试服   │ │ JVM 参数预览   │
-    ╰────────────────╯ ╰────────────╯ ╰───────────────╯
+Layout (btop style: three titled boxes)
+    ╭ user ──────────╮ ╭ instance ──╮ ╭ config ────────╮
+    │ ▀▀▀▀▀▀▀▀        │ │ ▸ survival  │ │ version / mem  │
+    │ Steve           │ │   test      │ │ JVM args       │
 
-左栏上下排：头像在上（8 列 × 4 行，半块字符上下双色），账号信息在下。
-正版账号取玩家皮肤正脸；离线账号用固定的紫黑棋盘格，不联网。
-文案只有英文，集中在 text.py；界面不提供语言切换。
+Left column is stacked: avatar on top (8 cols x 4 rows, half-block glyphs with
+two colors), account info below. Premium accounts use the player skin face;
+offline accounts use a fixed magenta/black checkerboard and never touch the net.
+All copy is English and lives in text.py; the UI has no language switch.
 
-长任务（安装 / 启动 / 体检 / 改配置）把终端交还给子进程，编辑器退出后
-直接回到界面；启动这类长任务退出后按一个 q 回来。
+Long tasks (install / settings / doctor) hand the terminal to the child and come
+straight back when it exits. The game is launched in the background instead: its
+log streams into a full-screen view (g), so the UI never leaves the alternate
+screen and nothing is written to the shell history.
 
-按键
-    ↑↓ / jk   选择实例          ⏎   启动      l 打开实例目录（yazi/ranger/lf/mc）
-    m 模组列表    h 返回上一级
-    N 新建实例（选版本 → 选加载器 → 选加载器版本）
-    e 全局设置   E 实例配置   r 改名   C 复制   D 删除
-    a 账号   L 登录   d 体检   c 崩溃   Ctrl-R 刷新   q 退出
+Keys
+    ↑↓ / jk    select instance     ⏎  launch      l  open instance dir (yazi/ranger/lf/mc)
+    m  mods list    h  back
+    N  new instance (version -> loader -> loader version)
+    e  global settings   E  instance config   r  rename   C  copy   D  delete
+    a  accounts   L  login   d  doctor   c  crash log   Ctrl-R  refresh   q  quit
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg, java as java_mod, skin, text
+from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg, java as java_mod, logpipe, skin, text
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
                    LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
                    Screen, Term, clip, crop_around, dwidth, fit, rgb, tail_fit, wrap)
@@ -54,10 +56,11 @@ MIN_W, MIN_H = 56, 14
 
 
 def _resync_styles() -> None:
-    """主题换了：把本模块 import 进来的样式常量按 ansi 里的新配色重绑一遍。
+    """Theme changed: rebind the style constants this module imported from ansi.
 
-    样式是整数（ANSI 转义串在 ansi 里查表），所以换配色不用重画逻辑，
-    重新绑一下名字就行——但必须让每个引用点都重新取一次，故走 globals()。
+    Styles are integers (escape strings are looked up inside ansi), so switching palettes
+    needs no redraw logic -- just rebind the names. Every reference site must re-read
+    them, hence globals().
     """
     g = globals()
     for name in ("TITLE", "OK", "WARN", "ERR", "MUTED", "LABEL"):
@@ -67,15 +70,15 @@ def _resync_styles() -> None:
 # 顺序就是优先级——装不下时从尾巴上砍，窄屏不会只剩半截读不懂的词。
 HINTS_MAIN = (
     ("↑↓", "act.select"), ("⏎", "act.launch_short"), ("q", "act.quit"), ("N", "act.new"),
-    ("l", "act.dir"), ("m", "act.mods"), ("r", "act.rename"), ("D", "act.delete"),
+    ("l", "act.dir"), ("m", "act.mods"), ("g", "act.log"), ("r", "act.rename"), ("D", "act.delete"),
     ("C", "act.copy"), ("e", "act.globals"), ("E", "act.config"),
     ("a", "act.account"), ("L", "act.login_short"),
 )
 def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, str]]:
-    """把 (键, 说明) 组裁到 width 列：从前往后放，放不下就停。
+    """Trim a (key, label) group to width columns: place from the left, stop when full.
 
-    纯数据，不碰屏幕——底栏、框边、弹窗底边共用一份规则。
-    文案已经全是英文，len() 就是列宽，不用 dwidth。
+    Pure data, no screen access -- the bottom bar, box borders and modal footers all
+    share this one rule. All copy is English, so len() is the column width.
     """
     runs: list[tuple[str, str]] = []
     used = 0
@@ -90,7 +93,8 @@ def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, str]]:
 
 
 def hint_width(runs, sep: int = 2) -> int:
-    """这一组快捷键占多少列（不含两侧留白，可直接喂给 _box 定位）。"""
+    """How many columns this group takes (padding excluded; feed straight into _box).
+    """
     return sum(len(k) + 1 + len(d) for k, d in runs) + sep * max(0, len(runs) - 1)
 
 
@@ -99,9 +103,32 @@ HINTS_MODS = (
     ("l", "act.dir"), ("h", "act.back"), ("q", "act.quit"),
 )
 
+HINTS_LOG = (
+    ("↑↓", "act.scroll"), ("PgUp/PgDn", "act.page"), ("f", "act.follow"),
+    ("h", "act.back"), ("q", "act.quit"),
+)
+
+
+def _mmss(sec: float) -> str:
+    """How long it has been running: 0:07 / 12:03 -- the most useful number right after the window opens.
+    """
+    t = int(sec)
+    return f"{t // 60}:{t % 60:02d}"
+
+
+def _log_style(line: str) -> int:
+    """Color by log4j level: crashes should hurt, warnings get a nudge, the rest stays plain.
+    """
+    if "ERROR" in line or "FATAL" in line or "Exception" in line:
+        return ERR
+    if "WARN" in line or "WARNING" in line:
+        return WARN
+    return 0
+
 
 def _pack(args: list[str], width: int) -> list[str]:
-    """把一串参数按整词折行，尽量不把 -XX:+UseG1GC 这种词劈成两半。"""
+    """Wrap an argument string word by word, avoiding splits like -XX:+UseG1GC.
+    """
     lines: list[str] = []
     cur = ""
     for arg in args:
@@ -118,7 +145,8 @@ def _pack(args: list[str], width: int) -> list[str]:
 
 
 def _wrap(text: str, width: int) -> list[str]:
-    """按显示宽度折行：中文任意断，连续的 ASCII 词整体搬到下一行，不劈开文件名。"""
+    """Wrap by display width: CJK breaks anywhere, runs of ASCII words move whole, file names stay intact.
+    """
     tokens: list[str] = []
     buf = ""
     for ch in text:
@@ -183,9 +211,9 @@ def _rel_time(seconds: float) -> str:
 
 
 def _rel_short(seconds: float) -> str:
-    """同一套时间的紧凑写法：36s / 12m / 3h / 2d。
+    """Compact form of the same timestamps: 36s / 12m / 3h / 2d.
 
-    左栏「最近」那行只剩十来个字符，全称写不下。
+    The "last played" line in the left column has about ten characters, so the long form never fits.
     """
     seconds = max(0, int(seconds))
     if seconds < 60:
@@ -199,10 +227,11 @@ def _rel_short(seconds: float) -> str:
 
 @dataclass(slots=True)
 class _InstanceView:
-    """右栏要展示的实例状态：一次读盘算好，六段共用。
+    """Instance state shown in the right column: read once from disk, shared by six blocks.
 
-    以前这些字段散在 _right_body 开头几十行里，和排版混在一起；
-    抽出来以后「取数据」和「画布局」各自独立，加一栏也不用动别的段。
+    These fields used to be scattered over the first dozens of lines of _right_body,
+    mixed with layout. Pulling them out keeps "read the data" and "draw the layout"
+    independent, so adding a block does not disturb the others.
     """
 
     name: str
@@ -251,11 +280,11 @@ _MAIN_KEYS = {
 
 
 class _Rows:
-    """框内竖排写入器：光标只往下走，越界之后所有写入静默丢弃。
+    """Vertical writer inside a box: the cursor only moves down; past the bottom every write is silently dropped.
 
-    以前每写一行都要 `if y > max_y: return`，一个 140 行的函数里重复十几次，
-    真正的内容被判断语句切碎。把 y 收进对象以后，分段方法只回答「写什么」，
-    「还画得下吗」由这里统一处理。
+    Previously each line needed `if y > max_y: return`, repeated a dozen times inside a
+    140-line function, cutting the real content into judge statements. With y inside an
+    object, section methods only answer "what", and "does it still fit" is handled here.
     """
 
     __slots__ = ("tui", "x", "y", "w", "max_y")
@@ -268,13 +297,15 @@ class _Rows:
         return self.w > 0 and self.y <= self.max_y
 
     def line(self, text: str, style: int = 0, indent: str = " ") -> None:
-        """一行文本，默认缩进一格；不缩进就传 indent=""。"""
+        """One line of text, indented one column by default; pass indent="" to disable.
+        """
         if self.room:
             self.tui.scr.put(self.x, self.y, clip(indent + text, self.w), style)
         self.y += 1
 
     def kv(self, key: str, val: str, style: int = 0, key_w: int = 5) -> None:
-        """左键右值，键列宽度由调用方算好传进来。"""
+        """A left key with a right value; the key column width is computed by the caller.
+        """
         if self.room:
             self.tui.scr.put(self.x, self.y, fit(key, key_w), MUTED)
             self.tui.scr.put(self.x + key_w, self.y,
@@ -282,18 +313,21 @@ class _Rows:
         self.y += 1
 
     def section(self, title: str) -> None:
-        """小节标题 + 延伸线，画完换下一行。"""
+        """Section title plus trailing rule; the next line starts after it.
+        """
         if self.room:
             self.tui._section(self.x, self.y, self.w, title)
         self.y += 1
 
     def blank(self) -> None:
-        """段间空一行——但只在没到框底时才让位，避免把最后一行挤出去。"""
+        """Blank separator line -- but only while the box still has room, so the last line never gets pushed out.
+        """
         if self.y < self.max_y:
             self.y += 1
 
     def skip(self, n: int = 1) -> None:
-        """无条件跳过 n 行（用于头像这类占位的固定高度）。"""
+        """Skip n rows unconditionally (for fixed-height placeholders such as the avatar).
+        """
         self.y += n
 
 
@@ -320,6 +354,13 @@ class TUI:
         self._mods_key = None
         self._mods_cache: list[dict] = []
         self.mods_dir: Path = Paths.instances
+        # 后台跑着的游戏：日志收进 logpipe.GameLog，界面按 g 翻
+        self.game: logpipe.GameLog | None = None
+        self.log_off = 0
+        self.log_follow = True
+        self._log_h = 10
+        self._game_rev = 0
+        self._game_done = False
         self.mod_sel = 0
         self.mod_offset = 0
         self.refresh()
@@ -341,7 +382,8 @@ class TUI:
         self.scr.invalidate()                     # 数据变了就整屏重画，别留上一次的碎字
 
     def _apply_theme(self) -> None:
-        """按 settings.theme 换配色；读不出来就退回内置配色并提示一次。"""
+        """Repaint from settings.theme; fall back to the built-in palette and warn once if unreadable.
+        """
         self._theme = theme.apply(self.settings)
         _resync_styles()
         err = self._theme.get("error")
@@ -352,7 +394,8 @@ class TUI:
             self._theme_err = None
 
     def _watch_theme(self) -> None:
-        """noctalia 换了壁纸/palette 会重新渲染配色文件：盯 mtime，变了就跟着换。"""
+        """noctalia rerenders its palette file when the wallpaper changes: watch mtime and follow.
+        """
         now = time.time()
         if now - getattr(self, "_theme_at", 0.0) < 1.5:
             return
@@ -385,7 +428,8 @@ class TUI:
         self.scr.invalidate()
 
     def back(self) -> bool:
-        """回退一级；已经在最外层返回 False，交给调用方决定要不要退出。"""
+        """Pop one level; already at the outermost level returns False, letting the caller decide to quit.
+        """
         if len(self.stack) <= 1:
             return False
         self.stack.pop()
@@ -397,7 +441,8 @@ class TUI:
         return Paths.instances / str(row.get("dir", ""))
 
     def _need_java(self, ver: str) -> int:
-        """沿 inheritsFrom 链找 javaVersion.majorVersion；都没有返回 0（表示不知道）。"""
+        """Walk the inheritsFrom chain for javaVersion.majorVersion; 0 when unknown.
+        """
         seen: set[str] = set()
         while ver and ver not in seen:
             seen.add(ver)
@@ -413,7 +458,8 @@ class TUI:
         return 0
 
     def _jar_exists(self, ver: str) -> bool:
-        """模组加载器的版本目录通常没有自己的 client jar，jar 在 inheritsFrom 的父版本里。"""
+        """A loader version dir usually has no client jar of its own; the jar lives in the inheritsFrom parent.
+        """
         seen: set[str] = set()
         while ver and ver not in seen:
             seen.add(ver)
@@ -433,7 +479,8 @@ class TUI:
         return self._jmaj[key]
 
     def _java_hint(self, cfg: dict, need: int) -> tuple[str, int]:
-        """右栏 Java 行：别只写「自动」，说清楚最终会用哪个。"""
+        """Right column Java line: never just "auto" -- say which java will actually be used.
+        """
         raw = str(cfg.get("java_path") or "").strip()
         auto = text.t("word.auto")
         if raw:
@@ -464,7 +511,8 @@ class TUI:
         self.push("mods")
 
     def _scan_mods(self, mods_dir: Path) -> list[dict]:
-        """mods/ 下的 .jar；Foo.jar.disabled 当已禁用的 Foo.jar。"""
+        """.jar files under mods/; Foo.jar.disabled counts as a disabled Foo.jar.
+        """
         if not mods_dir.is_dir():
             return []
         try:
@@ -506,7 +554,8 @@ class TUI:
     TUI_FMS = ("yazi", "ranger", "lf", "mc", "nnn", "vifm")
 
     def _file_manager(self) -> list[str] | None:
-        """FILE_MANAGER 写了就用它（跟 EDITOR 一个套路），没写返回 None 走探测。"""
+        """Use FILE_MANAGER when set (same pattern as EDITOR); return None to let detection run.
+        """
         raw = (os.environ.get("FILE_MANAGER") or "").strip()
         if not raw:
             return None
@@ -516,7 +565,8 @@ class TUI:
             return [raw]
 
     def _spawn(self, argv: list[str], cwd: Path, in_terminal: bool) -> None:
-        """TUI 程序挂起界面跑完再回来；图形程序异步拉起，不等它。"""
+        """TUI programs suspend the UI and resume after they exit; GUI programs spawn async, no wait.
+        """
         if not in_terminal:
             try:
                 subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.DEVNULL,
@@ -537,7 +587,8 @@ class TUI:
         self.scr.invalidate()
 
     def open_dir(self, path: Path) -> None:
-        """打开目录：$FILE_MANAGER → yazi/ranger/lf/mc/nnn/vifm → xdg-open。"""
+        """Open a directory: $FILE_MANAGER -> yazi/ranger/lf/mc/nnn/vifm -> xdg-open.
+        """
         if not path.is_dir():
             return self.toast(text.tf("err.dir_missing", path=path))
         custom = self._file_manager()
@@ -611,9 +662,65 @@ class TUI:
         else:
             self.hints(h - 1, w - 1, HINTS_MODS)
 
+    # ---- 全屏日志视图：游戏输出按行进这里，不再占终端
+    def _draw_log(self, w: int, h: int) -> None:
+        scr = self.scr
+        scr.clear()
+        pos = self.layout()
+        g = self.game
+        title = text.t("log.title")
+        if g and g.label:
+            title = f"{title} · {g.label}"
+        self._box(0, pos["y"], w, pos["hb"], title, self._game_state({"dir": g.label}) if g else "")
+        body_y, body_h = pos["body_y"], pos["body_h"]
+        self._log_h = max(1, body_h)
+        if body_y <= 0 or body_h <= 0:
+            return
+        x, iw = 2, w - 4
+        total = g.count() if g else 0
+        if not total:
+            scr.put(x, body_y, clip(text.t("log.empty"), iw), MUTED)
+        else:
+            bottom = max(0, total - body_h)
+            start = bottom if self.log_follow else max(0, min(self.log_off, bottom))
+            if self.log_follow:
+                self.log_off = bottom
+            for i, line in enumerate(g.window(start, body_h)):
+                scr.put(x, body_y + i, clip(line, iw), _log_style(line))
+        if self.msg and time.time() - self.msg_at < 4:
+            scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
+        else:
+            self.hints(h - 1, w - 1, HINTS_LOG)
+
+    def _game_state(self, row: dict) -> str:
+        """Running state in the corner of the instance box / log box; empty when it is another instance.
+        """
+        g = self.game
+        if not g or str(row.get("dir", "")) != g.label:
+            return ""
+        if g.rc is None:
+            return text.tf("log.running", s=_mmss(g.elapsed()))
+        return text.tf("log.exit", rc=g.rc)
+
+    def _pump_game(self) -> None:
+        """Check the child once per frame: invalidate when new log lines arrive, report the exit code once.
+        """
+        g = self.game
+        if g is None:
+            return
+        if g.rev != self._game_rev:
+            self._game_rev = g.rev
+            self.scr.invalidate()
+        if g.rc is not None and not self._game_done:
+            self._game_done = True
+            self.scr.invalidate()
+            if g.rc and self.view() != "log":     # 日志页里标题已经写着 exit 码
+                self.toast(text.tf("msg.game_exit", rc=g.rc))
+
     # ------------------------------------------------------------ 皮肤头像
     def _ensure_avatar(self) -> list:
-        """未登录：固定紫黑棋盘格，绝不联网；已登录：后台线程取官方皮肤，先给占位像素。"""
+        """Logged out: fixed magenta/black checkerboard, no networking; logged in: fetch the official skin in a thread, placeholder pixels meanwhile.
+        """
         acc = auth.active_account()
         if not acc or auth.verification(acc) != "verified":
             # 没验过的账号不联网取皮肤：否则手改 JSON 塞个别人的 uuid 就能把别人脑袋画出来
@@ -642,10 +749,11 @@ class TUI:
     # 权重为 0 时该栏消失；中栏永远保留
 
     def _split(self, avail: int, weights: tuple, mins: dict) -> dict[int, int]:
-        """按权重切分可用列数。
+        """Split the available columns by weight.
 
-        先按权重分；哪一栏算出来比最小宽度还窄，就先把它钉在最小宽度，
-        剩下的列再在其余栏之间按权重重新分（不会出现中栏被右栏反超）。
+        First distribute by weight; any column narrower than its minimum gets pinned there
+        and the rest is redistributed among the remaining columns (the middle one never ends
+        up narrower than the right one).
         """
         widths: dict[int, int] = {}
         free = list(mins)
@@ -697,14 +805,15 @@ class TUI:
 
     # ------------------------------------------------------------ 绘制原语
     def hints(self, y: int, w: int, items) -> None:
-        """底栏快捷键。裁剪逻辑在模块级 hint_runs()，这里只管摆到第 y 行。"""
+        """Bottom-bar hints. Trimming lives in the module-level hint_runs(); this only places them on row y.
+        """
         self.draw_hint_runs(1, y, hint_runs(items, w))
 
     def draw_hint_runs(self, x: int, y: int, runs, sep: int = 2) -> int:
-        """把一组已裁剪的快捷键画在 (x, y)，返回下一个空列。
+        """Draw a trimmed hint group at (x, y) and return the next free column.
 
-        留给边框用：`_box` 的顶边右端、底边中段都能直接调这个函数，
-        宽度先算好给 hint_width()，不用再写一遍定位算术。
+        Meant for borders: the top-right of a _box and the middle of its bottom edge can call
+        this directly. Compute the width with hint_width() first, no positioning math repeated.
         """
         scr = self.scr
         for k, d in runs:
@@ -730,9 +839,9 @@ class TUI:
 
     def _modal_frame(self, x: int, y: int, w: int, h: int,
                      title: str, note: str, brd: int, sep: bool = True) -> None:
-        """浮层边框：圆角 + 标题嵌在顶边，右边可带一句灰色说明。
+        """Floating frame: rounded corners, title embedded in the top edge, optional gray note on the right.
 
-        sep=False 用于没有列表的纯输入框（单行对话框），省掉那条分隔线。
+        sep=False for pure input boxes without a list (single-line dialogs), dropping the divider.
         """
         if w < 4 or h < 3:
             return
@@ -754,7 +863,8 @@ class TUI:
             scr.put(x + w - 1, y + 2, "┤", brd)
 
     def _section(self, x: int, y: int, width: int, title: str) -> None:
-        """框内小标题：标题 + 一条淡淡的延伸线。"""
+        """Small heading inside a box: title plus a faint trailing rule.
+        """
         if width <= 0:
             return
         head = f" {title} "
@@ -769,7 +879,8 @@ class TUI:
         self.scr.put(x + key_w, y, clip(val, max(0, width - key_w)), vstyle)
 
     def _draw_clock(self) -> None:
-        """顶栏右侧的版本号 + 时钟。弹窗盖着主界面时也要能单独刷这一格。"""
+        """Version and clock on the right of the top bar. Must also redraw alone when a modal covers the UI.
+        """
         scr = self.scr
         if scr.w < MIN_W:
             return
@@ -793,6 +904,9 @@ class TUI:
                     fit(text.tf("err.min_size", w=MIN_W, h=MIN_H), max(0, w - 1)), MUTED)
             return
 
+        if self.view() == "log":
+            self._draw_log(w, h)
+            return
         if self.view() != "main":
             self._draw_mods(w, h)
             return
@@ -818,7 +932,8 @@ class TUI:
         count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
         self._box(pos["x_m"], pos["y"], pos["w_m"], hb, text.t("mid.title"), count)
         if pos["right"]:
-            self._box(pos["x_r"], pos["y"], pos["w_r"], ri, text.t("right.instance"))
+            self._box(pos["x_r"], pos["y"], pos["w_r"], ri, text.t("right.instance"),
+                      self._game_state(self.current() or {}))
             if hb - ri >= 5:
                 self._box(pos["x_r"], pos["y"] + ri, pos["w_r"], hb - ri,
                           text.t("right.mods"), self._mods_count(self.current()))
@@ -850,7 +965,8 @@ class TUI:
         self._left_last_run(down)
 
     def _left_account(self, rows: _Rows) -> None:
-        """头像 8 列 × 4 行占满最上面四行，账号信息一律排在它下面。"""
+        """Avatar is 8 columns x 4 rows filling the top four rows; account info always goes below it.
+        """
         acc = auth.active_account()
         self._draw_avatar(rows.x, rows.y, self._ensure_avatar(), min(8, rows.w))
         rows.skip(4)
@@ -863,10 +979,7 @@ class TUI:
         rows.skip(1)
 
     def _account_badge(self, acc: dict | None, w: int) -> tuple[str, int]:
-        """名字下面那行：校验状态 + 正版剩余时间。
-
-        承诺只写能兑现的：签名对不上（手改 accounts.json、拷别人的文件）就不能显示
-        「正版 ✓」，哪怕 expires_at 写着未来。这里是这个洞的界面出口。
+        """The line under the name: verification state plus premium token time left.
         """
         if not acc:
             return text.t("left.login_key"), MUTED
@@ -885,7 +998,8 @@ class TUI:
                        h=rem // 3600, m=(rem % 3600) // 60), OK
 
     def _left_settings(self, rows: _Rows) -> None:
-        """全局配置七行：源 / 主题 / 布局 / Java / 内存 / JVM / env / 窗口。"""
+        """Global config lines: source / theme / columns / java / memory / jvm / env / window.
+        """
         kw = max(5, max(dwidth(text.t(k)) for k in
                         ("word.source", "word.theme", "Java", "word.memory",
                          "JVM", "env", "word.window")) + 1)
@@ -922,9 +1036,7 @@ class TUI:
                 MUTED, key_w=kw)
 
     def _left_last_run(self, rows: _Rows) -> None:
-        """最近一次启动压成一行：`最近 生存服 · 3 分钟前`。
-
-        拆成两框后这一栏只剩十来行，原来的两行版本放不下了。
+        """Fold the last launch into one line: `last survival . 3 minutes ago`.
         """
         hit = self._last_log()
         if not hit:
@@ -1006,7 +1118,8 @@ class TUI:
 
     # ---- 右栏下框：模组清单
     def _panel_mods(self, row: dict | None) -> list[dict]:
-        """选中实例 mods/ 的清单，按目录 mtime 缓存——每帧扫一次 iterdir 没必要。"""
+        """Mod list of the selected instance, cached by directory mtime -- scanning iterdir every frame is wasteful.
+        """
         if not row:
             return []
         d = self.instance_dir(row) / "mods"
@@ -1027,7 +1140,8 @@ class TUI:
         return f"{sum(1 for m in mods if m['enabled'])}/{len(mods)}"
 
     def _draw_mods_panel(self, x: int, y: int, w: int, max_y: int, row: dict) -> None:
-        """模组框：启用数 + 清单，禁用的一律打 ×。"""
+        """Mods box: enabled count plus list; disabled entries get a cross.
+        """
         scr = self.scr
         mods = self._panel_mods(row)
         if not mods:
@@ -1043,9 +1157,7 @@ class TUI:
             scr.put(x, y + 1 + i, clip(mark + m["name"], w), style)
 
     def _right_body(self, x: int, y: int, w: int, max_y: int, row: dict) -> None:
-        """右栏正文：基本信息 → JVM → env → 内容 → 目录 → 日志尾巴。
-
-        每段只负责「写什么」，写到框底由 _Rows 自动停笔。
+        """Right column body: info -> JVM -> env -> content -> directory -> log tail.
         """
         info = self._describe(row)
         rows = _Rows(self, x, y, w, max_y)
@@ -1057,7 +1169,8 @@ class TUI:
         self._right_log(rows, info)
 
     def _describe(self, row: dict) -> _InstanceView:
-        """把右栏要用的字段一次算好：读实例配置、查版本文件、算 Java 与内存。"""
+        """Compute the fields the right column needs in one pass: instance config, version files, java and memory.
+        """
         inst_dir, ver = row["dir"], row["version"]
         vpath = Paths.versions / ver / f"{ver}.json"
         game = Paths.instances / inst_dir
@@ -1096,7 +1209,8 @@ class TUI:
         )
 
     def _right_head(self, rows: _Rows, info: _InstanceView) -> None:
-        """版本 / 名称 / 类型 / 内存 / 窗口 / Java，版本缺失时补一段修复提示。"""
+        """Version / name / type / memory / window / java, plus a repair hint when the version is missing.
+        """
         if info.has_version:
             base = text.tf("inst.based_on", ver=info.parent) if info.parent else text.t("word.vanilla")
             typ = base + f"  jar{'✓' if info.jar_ok else '✗'}"
@@ -1128,7 +1242,8 @@ class TUI:
             rows.line(line, MUTED)
 
     def _right_jvm(self, rows: _Rows, info: _InstanceView) -> None:
-        """真会拼进 java 命令行的那一串；超过 6 行折叠成一句。"""
+        """The exact string that lands on the java command line; collapsed into one line past six rows.
+        """
         rows.section(text.t("right.jvm"))
         parts = _pack(info.argv, max(1, rows.w - 1))
         for part in parts[:6]:
@@ -1139,10 +1254,7 @@ class TUI:
             rows.line(text.t("right.jvm_empty"), MUTED)
 
     def _right_env(self, rows: _Rows, info: _InstanceView) -> None:
-        """环境变量压成一行：只有一条就原样写，多了只报个数。
-
-        拆出「模组信息」框以后实例信息只剩十几行，占三行的 env 会把
-        目录和时间挤没，只留一个挂在框底的「env」标题更难看。
+        """Environment variables on one line: a single entry as-is, several summarized by count.
         """
         items = [f"{k}={v}" for k, v in info.env.items()]
         if not items:
@@ -1153,14 +1265,16 @@ class TUI:
             rows.line(text.tf("right.env_count", n=len(items)), 0)
 
     def _right_content(self, rows: _Rows, info: _InstanceView) -> None:
-        """存档 / 模组 / 资源包数量 + 日志多久没动，压成一行（拆框后没整段给它）。"""
+        """Saves / mods / resource packs plus log age on one line (no full block left after the split).
+        """
         when = (_rel_time(time.time() - info.log.stat().st_mtime)
                 if info.log.exists() else text.t("word.none"))
         rows.line(f"{self._count_line(info.game)} · {text.tf('right.log_when', when=when)}",
                   MUTED)
 
     def _count_line(self, game: Path) -> str:
-        """「存档3 模组12 包2」；目录不存在或读不动就记 0。"""
+        """"saves 3 mods 12 packs 2"; missing or unreadable directories count as 0.
+        """
         parts = []
         for key, sub in (("right.saves", "saves"), ("right.mods_n", "mods"),
                          ("right.packs", "resourcepacks")):
@@ -1172,7 +1286,8 @@ class TUI:
         return " ".join(parts)
 
     def _right_dir(self, rows: _Rows, info: _InstanceView) -> None:
-        """实例目录：把家目录缩成 ~，一行放不下就只留末两段。"""
+        """Instance directory: home collapsed to ~; keep only the last two segments when it does not fit.
+        """
         if rows.max_y - rows.y < 2:       # 只剩最后一行就别挂个光秃秃的标题
             return
         rows.blank()
@@ -1184,7 +1299,8 @@ class TUI:
             rows.line(part, MUTED)
 
     def _right_log(self, rows: _Rows, info: _InstanceView) -> None:
-        """剩余空间拿最近日志填，别让下半截空着。"""
+        """Fill the remaining space with the newest log, so the lower half is never empty.
+        """
         tail = self._log_tail(info.log, 6)
         if not tail or rows.max_y - rows.y < 3:   # 放不下就整段不画
             return
@@ -1194,7 +1310,8 @@ class TUI:
             rows.line(line, MUTED)
 
     def _log_tail(self, path: Path, n: int = 6) -> list[str]:
-        """日志尾巴，按 (mtime, size) 缓存，别每帧读盘。"""
+        """Log tail cached by (mtime, size); never read the disk every frame.
+        """
         try:
             st = path.stat()
         except OSError:
@@ -1220,11 +1337,7 @@ class TUI:
 
     # ------------------------------------------------------------ 输入
     def prompt(self, label: str, default: str = "", select: bool = True) -> str | None:
-        """浮窗单行输入：回车确认、ESC 取消；←/→/Home/End/Delete 按字符移动与删除。
-
-        预填的默认值是「选中」状态（反色显示），敲第一个字就整段替换掉 ——
-        以前是直接往预填文本后面追加，真机上改个名会变成
-        `neoforge-26.2.0.96neoforge26.2` 这种拼接串，目录名一错版本就找不到。
+        """Single-line floating input: Enter confirms, ESC cancels; arrows / Home / End / Delete edit by character.
         """
         scr, term = self.scr, self.term
         buf, cur = default, len(default)  # buf 是整段文本，cur 是字符索引（不是显示列）
@@ -1304,7 +1417,8 @@ class TUI:
 
 
     def confirm(self, label: str) -> bool:
-        """底栏反色单键确认，y/Y 为真，其余（含 ESC）为假。"""
+        """Inverse-video single-key confirm in the bottom bar; y/Y mean yes, anything else (ESC included) means no.
+        """
         scr = self.scr
         uw = max(1, scr.w - 1)
         scr.put(1, scr.h - 1, fit(" " + label + "  [y/N]", uw - 1), REVERSE)
@@ -1312,7 +1426,8 @@ class TUI:
         return self.term.key(3.0) in ("y", "Y")
 
     def show_text(self, title: str, text: str) -> None:
-        """全屏滚动文本，q / ESC 返回。"""
+        """Full-screen scrolling text; q / ESC returns.
+        """
         scr, term = self.scr, self.term
         lines = text.splitlines() or [""]
         top = 0
@@ -1341,7 +1456,8 @@ class TUI:
                 top = max(0, top - rows)
 
     def external(self, args: list[str], title: str, pause: bool = True) -> int:
-        """挂起界面跑子进程。pause=True 结束时等回车；编辑器这类直接回来。"""
+        """Suspend the UI and run a child. pause=True waits for Enter at the end; editors return directly.
+        """
         self.term.suspend()
         if pause:
             print(f"\n▶ {title}\n")
@@ -1360,7 +1476,8 @@ class TUI:
         return rc
 
     def _wait_q(self) -> None:
-        """长任务退出后等一个 q，不用再敲回车；非 tty 退回原来那一行。"""
+        """After a long task, wait for one q instead of Enter; non-tty falls back to the plain line.
+        """
         try:
             if not sys.stdin.isatty():
                 raise OSError("not a tty")
@@ -1403,18 +1520,28 @@ class TUI:
         # 没有已验证所有权的账号就别调起子进程了，省得挂起终端再报错。
         if auth.active_account() is None:
             return self.toast(text.t("err.login_to_launch") + " · L")
-        rc = self.external(["launch", row["dir"]], text.tf("act.launch", name=row["dir"]))
-        self.refresh()
-        # 屏幕已经擦干净了，异常退出码得单独说一声，别静默
-        if rc:
-            self.toast(text.tf("msg.game_exit", rc=rc))
+        # 日志一律由 logpipe 接管，界面不挂起
+        self.start_game(row)
+
+    def start_game(self, row: dict) -> None:
+        """Launch the game in the background with its log buffered; the UI never suspends and g opens the view.
+        """
+        if self.game is not None and self.game.alive:
+            return self.toast(text.t("msg.game_running"))
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        argv = [sys.executable, "-m", "wmcl", "launch", str(row["dir"])]
+        try:
+            self.game = logpipe.GameLog(argv, env=env, cwd=ROOT,
+                                        label=str(row["dir"]))
+        except OSError as exc:
+            return self.toast(text.tf("err.open", err=exc))
+        self._game_rev, self._game_done = 0, False
+        self.log_off, self.log_follow = 0, True
+        self.push("log")
 
     def pick(self, title: str, items: list, note: str = "", start: int = 0) -> str | None:
-        """全屏列表选择：输字过滤、↑↓ 选、⏎ 返回，Esc 取消。
-
-        items 可以是字符串，也可以是 (显示, 值) —— 版本列表用后者：
-        左边带 ✓ 标记，右边才是真正的版本 id。
-        过滤后一条不剩时，⏎ 把输入原样当版本 id 返回（离线手输的兜底）。
+        """Full-screen list picker: type to filter, arrows to move, Enter to accept, Esc to cancel.
         """
         scr, term = self.scr, self.term
         labels = [it[0] if isinstance(it, tuple) else it for it in items]
@@ -1514,9 +1641,7 @@ class TUI:
             scr.flush()
 
     def _warm_manifest(self) -> None:
-        """启动就把版本清单抓起来：等用户按 N 时通常已经就绪。
-
-        磁盘缓存命中时是瞬间返回；过期或缺失才在后台拉，界面不等它。
+        """Fetch the version manifest at startup: by the time the user presses N it is usually ready.
         """
         def work() -> None:
             try:
@@ -1529,13 +1654,15 @@ class TUI:
         threading.Thread(target=work, name="wmcl-manifest", daemon=True).start()
 
     def _flash(self, text: str) -> None:
-        """先画一句提示刷出去，再做可能阻塞的事——别让人对着没反应的空屏。"""
+        """Paint a message first, then do the possibly blocking work -- never leave a dead blank screen.
+        """
         self.toast(text)
         self.draw()
         self.scr.flush()
 
     def _version_choices(self) -> list[tuple[str, str]]:
-        """下拉用的版本表：先列已装的（带 ✓），再列远端正式版。"""
+        """Version table for the dropdown: installed ones first (with a check), then remote releases.
+        """
         installed: list[str] = []
         try:
             installed = [row["id"] for row in self.meta.installed()]
@@ -1553,7 +1680,8 @@ class TUI:
         return out
 
     def act_new(self) -> None:
-        """N：一个向导走完。游戏版本 → 加载器 → 加载器版本 → 实例名 → 装 → 落位。"""
+        """N: one wizard, start to finish. game version -> loader -> loader version -> name -> install -> place.
+        """
         cur = self.current() or {}
         mc = self._pick_mc(cur)
         if not mc:
@@ -1583,7 +1711,8 @@ class TUI:
         self._after_install(before, inst_name)
 
     def _pick_mc(self, cur: dict) -> str | None:
-        """第一步：选游戏版本。拿不到列表就让手输；取消返回 None。"""
+        """Step one: pick the game version. Type it manually when the list is unavailable; None cancels.
+        """
         if not self.meta.has_manifest:        # 冷启动首次：先给句话再等网络
             self._flash(text.t("msg.fetching_versions"))
         choices = self._version_choices()
@@ -1595,13 +1724,15 @@ class TUI:
         return self.pick(text.t("pick.choose_version"), choices, start=start) or None
 
     def _pick_loader(self) -> str | None:
-        """第二步：要不要装加载器。"""
+        """Step two: install a mod loader or not.
+        """
         return self.pick(text.t("word.loader"),
                          [(text.t(label), kind) for label, kind in _LOADERS],
                          text.t("hint.loader_mods"))
 
     def _pick_loader_version(self, kind: str, mc: str) -> str | None:
-        """第三步：加载器版本。列表拉不到就让手输，空回车按 latest。"""
+        """Step three: loader version. Manual input when the list is unavailable; empty means latest.
+        """
         name = "Fabric" if kind == "fabric" else "NeoForge"
         items: list[tuple[str, str]] = []
         try:
@@ -1629,7 +1760,8 @@ class TUI:
         return v.strip() or "latest"          # 直接回车 = 最新
 
     def _default_name(self, mc: str, kind: str, loader: str | None) -> str:
-        """实例名默认值：原版用版本号，加载器带前缀。"""
+        """Default instance name: the version for vanilla, a prefixed form for loaders.
+        """
         if kind == "vanilla":
             return mc
         if kind == "fabric":
@@ -1639,7 +1771,8 @@ class TUI:
         return f"neoforge-{mc}"
 
     def _install_cmd(self, mc: str, kind: str, loader: str | None) -> tuple[list[str], str]:
-        """把向导里的选择翻译成 CLI 参数，顺便生成给人看的那句说明。"""
+        """Translate the wizard choices into CLI flags and build the human-readable summary.
+        """
         if kind == "vanilla":
             return ["install", mc], mc
         if kind == "fabric":
@@ -1649,14 +1782,16 @@ class TUI:
         return ["neoforge", mc, *extra], f"NeoForge {loader or 'latest'} · {mc}"
 
     def _version_names(self) -> set[str]:
-        """已装版本目录名；versions 目录还不存在就是空集。"""
+        """Installed version directory names; empty when versions/ does not exist yet.
+        """
         try:
             return {p.name for p in Paths.versions.iterdir()}
         except OSError:
             return set()
 
     def _after_install(self, before: set[str], inst_name: str) -> None:
-        """装完落位：安装脚本会自建实例目录，用户改过名就再 rename 一次。"""
+        """Place the finished install: the installer creates the instance dir itself, so rename again if the user changed the name.
+        """
         # 只认这次新出现、而且真建了 instances/<x>/instance.json 的版本：
         # 装加载器时原版只是底座，不该被当成「这次新建的实例」
         fresh = [v for v in sorted(self._version_names() - before)
@@ -1691,7 +1826,8 @@ class TUI:
         self.toast(text.tf("msg.deleted", name=row["dir"]))
 
     def act_clone(self) -> None:
-        """C：整目录复制，名字默认填好 <原名>-copy，可以直接改。"""
+        """C: copy the whole directory, name pre-filled as <name>-copy and editable.
+        """
         row = self.current()
         if not row:
             return self.toast(text.t("err.nothing_to_copy"))
@@ -1714,7 +1850,8 @@ class TUI:
         self.toast(text.tf("msg.copied", name=p.name))
 
     def act_rename(self) -> None:
-        """r：实例改名，目录名和 instance.json 一起改。"""
+        """r: rename the instance, moving both the directory and instance.json.
+        """
         row = self.current()
         if not row:
             return self.toast(text.t("err.nothing_to_rename"))
@@ -1733,7 +1870,8 @@ class TUI:
         self.toast(text.tf("msg.renamed", name=p.name))
 
     def act_verify(self) -> None:
-        """V：让服务端确认当前账号的令牌，顺便揭穿手改的 accounts.json。"""
+        """V: ask the server to confirm the current token, exposing hand-edited accounts.json.
+        """
         acc = auth.active_account()
         if not acc:
             return self.toast(text.t("err.login_first"))
@@ -1748,7 +1886,8 @@ class TUI:
                    else text.t("msg.offline"))
 
     def act_edit(self) -> None:
-        """E：编辑当前实例的 instance.json。"""
+        """E: edit the instance.json of the selected instance.
+        """
         row = self.current()
         if not row:
             return self.toast(text.t("err.nothing_to_edit"))
@@ -1760,7 +1899,8 @@ class TUI:
         self.toast(text.tf("msg.read_back", name=f"{row['dir']}/instance.json"))
 
     def act_settings(self) -> None:
-        """e：编辑全局 settings.json。"""
+        """e: edit the global settings.json.
+        """
         if not self._editor():
             return self.toast(text.t("hint.set_editor"))
         self.external(["settings", "edit"], text.t("act.edit_settings"), pause=False)
@@ -1833,27 +1973,78 @@ class TUI:
             while True:
                 self.scr.resize()
                 self._watch_theme()
+                self._pump_game()
                 self.draw()
                 self.scr.flush()
-                key = self.term.key(0.5)
+                # 有子进程在吐日志就勤快点刷；没有就 0.5s 一次，别空转
+                key = self.term.key(0.15 if (self.game and self.game.alive) else 0.5)
                 if key is not None and not self._on_key(key):
                     clean = True
                     return 0
         finally:
+            # 游戏进程独立于启动器：q 退出界面不等于关游戏，这里不 terminate，
+            # 只把管道读端关掉（Java 对 EPIPE 是静默的，游戏照常跑）。
+            if self.game is not None:
+                try:
+                    if self.game.proc.stdout:
+                        self.game.proc.stdout.close()
+                except Exception:
+                    pass
             # 正常退出清屏；异常退出把 traceback 留在屏幕上，别擦掉
             self.term.leave(
                 clear=clean and bool(config.load_settings().get("clear_on_exit", True)))
 
     def _on_key(self, key: str) -> bool:
-        """处理一个按键，返回 False 表示退出程序。"""
+        """Handle one key press; False means quit the program.
+        """
         if key == CTRL_C:
             return False
-        if self.view() == "mods":
+        view = self.view()
+        if view == "log":
+            return self._on_key_log(key)
+        if view == "mods":
             return self._on_key_mods(key)
         return self._on_key_main(key)
 
+    def _on_key_log(self, key: str) -> bool:
+        """Log view: scroll, page, f to follow, h back to the main screen.
+        """
+        g = self.game
+        total = g.count() if g else 0
+        page = max(1, self._log_h - 1)
+        bottom = max(0, total - self._log_h)
+        if key in ("h", ESC):
+            return self.back()
+        if key == "q":
+            return False                      # 和主界面一致：q 退出程序
+        if key == "f":
+            self.log_follow = not self.log_follow
+            if self.log_follow:
+                self.log_off = bottom
+        elif key in (UP, "k"):
+            self.log_follow = False
+            self.log_off = max(0, self.log_off - 1)
+        elif key in (DOWN, "j"):
+            self.log_off = min(bottom, self.log_off + 1)
+            self.log_follow = self.log_off >= bottom
+        elif key == PGUP:
+            self.log_follow = False
+            self.log_off = max(0, self.log_off - page)
+        elif key == PGDN:
+            self.log_off = min(bottom, self.log_off + page)
+            self.log_follow = self.log_off >= bottom
+        elif key == HOME:
+            self.log_follow = False
+            self.log_off = 0
+        elif key == END:
+            self.log_follow = True
+            self.log_off = bottom
+        self.scr.invalidate()
+        return True
+
     def _on_key_mods(self, key: str) -> bool:
-        """模组列表：j/k 选，空格或 D 切换启用，h 回上一级。"""
+        """Mod list: j/k moves, space or D toggles, h goes up one level.
+        """
         if key in ("h", ESC):
             return self.back()               # 栈底再按 h 就退出
         total = len(self.mods)
@@ -1874,7 +2065,8 @@ class TUI:
         return True
 
     def _on_key_main(self, key: str) -> bool:
-        """主界面：导航键自己管，其余一律查 _MAIN_KEYS 表。"""
+        """Main screen: navigation keys handle themselves, everything else goes through _MAIN_KEYS.
+        """
         if key in ("q", ESC):
             return False
         if key in (DOWN, "j", UP, "k", HOME, END, PGUP, PGDN):
@@ -1886,7 +2078,8 @@ class TUI:
         return True
 
     def _move_sel(self, key: str) -> None:
-        """上下移动选中实例；PgUp/PgDn 翻一屏。"""
+        """Move the selected instance up or down; PgUp/PgDn jump one screen.
+        """
         last = max(0, len(self.instances) - 1)
         page = max(1, self.layout()["body_h"] - 1)
         if key in (DOWN, "j"):
@@ -1904,7 +2097,8 @@ class TUI:
 
     # 键位表里这几项不直接对应 act_*，包一层让表保持纯数据
     def _login(self) -> None:
-        """L：挂起界面跑登录，回来刷新账号信息。"""
+        """L: suspend the UI, run login, then refresh account info.
+        """
         self.external(["login"], text.t("act.login"))
         self.refresh()
 
@@ -1915,7 +2109,8 @@ class TUI:
         self.toast(text.t("msg.at_main"))
 
     def _reload(self) -> None:
-        """Ctrl-R：重扫实例，磁盘上手工改过也能看到。"""
+        """Ctrl-R: rescan instances, so manual edits on disk show up too.
+        """
         self.refresh()
         self.toast(text.t("msg.refreshed"))
 

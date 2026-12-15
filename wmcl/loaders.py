@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""加载器安装：Fabric（profile json）与 NeoForge（installer.jar + processor）。
+"""Loader install: Fabric (profile json) and NeoForge (installer.jar + processors).
 
-NeoForge 的关键点：官方 installer.jar 里自带 install_profile.json 与 version.json，
-直接解包读取即可，完全不需要 /api/maven/versions 那条会被 RST 的接口。
+The key to NeoForge: the official installer.jar carries install_profile.json and
+version.json, so unpacking and reading them is enough -- no need for the
+/api/maven/versions endpoint that keeps getting reset.
 """
 from __future__ import annotations
 
@@ -37,10 +38,10 @@ def install_fabric(mc: str, loader: str, dl: Downloader, meta, progress=None) ->
     profile.setdefault("inheritsFrom", mc)
     (vdir / f"{vid}.json").write_text(json.dumps(profile, ensure_ascii=False, indent=1), "utf-8")
 
-    print(f"下载 Fabric {loader} 依赖…")
+    print(f"Downloading Fabric {loader} dependencies...")
     install_libraries(profile, dl, progress=progress)
     instance.ensure(vid)
-    print(f"Fabric 实例已就绪：{vid}")
+    print(f"Fabric instance ready: {vid}")
     return meta.resolve(vid)
 
 
@@ -55,7 +56,7 @@ def _extract_installer(jar: Path, work: Path) -> tuple[dict, dict]:
 
 
 class _Ctx:
-    """processor 的占位符取值表。"""
+    """Placeholder lookup for a processor."""
 
     def __init__(self, root: Path, mc_jar: Path, installer: Path, workdir: Path, version: str):
         self.workdir = workdir
@@ -90,7 +91,7 @@ class _Ctx:
 
 
 def ensure_maven_soft(coord: Coord) -> Path:
-    """下载；404 时返回预期路径（该文件多半是前一步 processor 的产物）。"""
+    """Download; on 404 return the expected path (that file is usually a previous processor output)."""
     dest = Paths.libraries / coord.path
     if dest.exists() and dest.stat().st_size > 0:
         return dest
@@ -104,15 +105,15 @@ def ensure_maven_soft(coord: Coord) -> Path:
 
 def run_processors(profile: dict, ctx: _Ctx, java: Path, workdir: Path) -> None:
     procs = [p for p in profile.get("processors", []) if "client" in (p.get("sides") or ["client"])]
-    print(f"执行 {len(procs)} 个 processor（客户端）…")
+    print(f"Running {len(procs)} processors (client)...")
     for idx, proc in enumerate(procs, 1):
         jar_coord = Coord.parse(proc["jar"])
         jar = ensure_maven_soft(jar_coord)
         if not jar.exists():
-            raise RuntimeError(f"processor {idx} 的 jar 不存在：{jar}")
+            raise RuntimeError(f"processor {idx}: jar not found: {jar}")
         main = jar_main_class(jar)
         if not main:
-            raise RuntimeError(f"processor {idx} 的 jar 没有 Main-Class：{jar.name}")
+            raise RuntimeError(f"processor {idx}: jar has no Main-Class: {jar.name}")
 
         cp = [str(jar)]
         for entry in proc.get("classpath", []):
@@ -136,7 +137,7 @@ def run_processors(profile: dict, ctx: _Ctx, java: Path, workdir: Path) -> None:
         res = subprocess.run(argv, cwd=workdir, capture_output=True, text=True)
         if res.returncode != 0:
             tail = "\n".join((res.stdout + res.stderr).strip().splitlines()[-25:])
-            raise RuntimeError(f"processor 失败（{main}，exit={res.returncode}）：\n{tail}")
+            raise RuntimeError(f"processor failed ({main}, exit={res.returncode}):\n{tail}")
 
 
 def install_neoforge(mc: str, nfver: str, java: Path, dl: Downloader, meta, progress=None) -> dict:
@@ -146,7 +147,7 @@ def install_neoforge(mc: str, nfver: str, java: Path, dl: Downloader, meta, prog
     rid = f"neoforge-{nfver}"
     installer = Paths.runtime / "installers" / f"{rid}-installer.jar"
     if not installer.exists():
-        print(f"下载 NeoForge 安装器 {nfver}（BMCLAPI）…")
+        print(f"Downloading NeoForge installer {nfver} (BMCLAPI)...")
         dl.download(Task(url=EP["maven"].format(
             path=f"net/neoforged/neoforge/{nfver}/neoforge-{nfver}-installer.jar"),
             dest=installer))
@@ -164,9 +165,9 @@ def install_neoforge(mc: str, nfver: str, java: Path, dl: Downloader, meta, prog
     version["id"] = vid
     (vdir / f"{vid}.json").write_text(json.dumps(version, ensure_ascii=False, indent=1), "utf-8")
 
-    print("下载 NeoForge 运行库…")
+    print("Downloading NeoForge runtime libraries...")
     install_libraries(version, dl, progress=progress)
-    print("下载安装器依赖…")
+    print("Downloading installer dependencies...")
     install_libraries(profile, dl, progress=progress)
 
     mc_jar = Paths.versions / mc / f"{mc}.jar"
@@ -174,5 +175,5 @@ def install_neoforge(mc: str, nfver: str, java: Path, dl: Downloader, meta, prog
     run_processors(profile, ctx, java, work)
 
     instance.ensure(vid)
-    print(f"NeoForge 实例已就绪：{vid}")
+    print(f"NeoForge instance ready: {vid}")
     return meta.resolve(vid)

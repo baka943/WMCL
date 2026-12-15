@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""路径、镜像源、本地设置。
+"""Paths, mirrors, local settings.
 
-数据目录优先级：
-    WMCL_HOME > 旧变量 MCL_HOME（兼容） > ~/.local/share/wmcl
-首次运行若发现旧目录 ~/.local/share/mcl 且新目录不存在，会自动改名迁移；
-不想迁移就设 WMCL_NO_MIGRATE=1。
+Data directory priority:
+    WMCL_HOME > legacy MCL_HOME (compatibility) > ~/.local/share/wmcl
+On first run, if the legacy ~/.local/share/mcl exists and the new one does not, it is
+renamed over automatically; set WMCL_NO_MIGRATE=1 to opt out.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _resolve_root() -> Path:
 
 
 def migrate_legacy_root() -> None:
-    """把 mcl 时代的数据目录整体改名成 wmcl，避免用户重下 400MB 资源。"""
+    """Rename the whole mcl-era data directory to wmcl so nobody re-downloads 400MB of assets."""
     if os.environ.get("WMCL_HOME") or os.environ.get("MCL_HOME"):
         return
     if os.environ.get("WMCL_NO_MIGRATE"):
@@ -38,9 +38,9 @@ def migrate_legacy_root() -> None:
     if _LEGACY_ROOT.is_dir() and not _NEW_ROOT.exists():
         try:
             _LEGACY_ROOT.rename(_NEW_ROOT)
-            print(f"[info] 已把旧数据目录迁移到 {_NEW_ROOT}")
+            print(f"[info] migrated the old data directory to {_NEW_ROOT}")
         except OSError as exc:
-            print(f"[warn] 旧数据目录迁移失败（{exc}），继续使用 {_LEGACY_ROOT}")
+            print(f"[warn] migrating the old data directory failed ({exc}); keeping {_LEGACY_ROOT}")
             globals()["ROOT"] = _LEGACY_ROOT
             Paths.root = _LEGACY_ROOT
             Paths._rebind()
@@ -120,8 +120,9 @@ DEFAULTS = {
     # 账号「已验证」的有效窗口（秒）：窗口内启动不再问 /minecraft/profile。
     # 0 = 每次启动都验；调大省一次请求，但手改的账号在窗口内仍可能被当成已验。
     "verify_window": 43200,
-    # 退出界面时清屏：游戏日志不会留在提示符上方。想看日志就改 false。
-    "clear_on_exit": True,
+    # 退出界面时清主屏。默认 false：游戏日志由 logpipe 收进 TUI，
+    # 主屏本来就没脏，再清一次只会把用户的 shell 历史擦掉。
+    "clear_on_exit": False,
 }
 
 # 首次运行时写进 settings.json 的键：只放用户真正会调的东西。
@@ -132,7 +133,7 @@ SETTINGS_KEYS = ("source", "java_path", "memory_min", "memory_max",
 
 
 def ensure_settings() -> Path | None:
-    """首次启动写出 settings.json，返回路径；已存在则返回 None。"""
+    """Write settings.json on first run and return its path; None when it already exists."""
     if Paths.settings.exists():
         return None
     Paths.root.mkdir(parents=True, exist_ok=True)
@@ -154,12 +155,12 @@ def load_settings() -> dict:
             # 免得残留配置跟着 dict 一路传下去，看着像还在生效。
             data.update({k: v for k, v in user.items() if k in SETTINGS_KEYS})
         except Exception as exc:  # 配置坏了不影响使用
-            print(f"[warn] settings.json 解析失败，忽略：{exc}")
+            print(f"[warn] settings.json could not be parsed, ignoring it: {exc}")
     return data
 
 
 def columns(settings: dict) -> tuple[float, float, float]:
-    """三栏权重，非法值一律回默认 [1, 2, 2]。中栏 0 会被抬到 1，避免整屏只剩两条边。"""
+    """Column weights; invalid values fall back to [1, 2, 2]. A middle of 0 is raised to 1 so the screen never becomes two edges."""
     v = settings.get("columns")
     if isinstance(v, (list, tuple)) and len(v) == 3:
         try:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""规则过滤（os / arch / features）与版本 JSON 合并。"""
+"""Rule filtering (os / arch / features) and version JSON merging."""
 from __future__ import annotations
 
 import platform
@@ -28,7 +28,7 @@ def _rule_hit(rule: dict, features: dict | None) -> bool:
 
 
 def allowed(rules: list[dict] | None, features: dict | None = None) -> bool:
-    """无 rules = 允许；有 rules 则：默认拒绝，任一 rule 命中即按 action 决定。"""
+    """No rules = allowed; with rules: deny by default, any matching rule applies its action."""
     if not rules:
         return True
     result = False
@@ -47,7 +47,7 @@ def libraries_for(version: dict, features: dict | None = None) -> list[dict]:
 
 
 def merge_versions(child: dict, parent: dict) -> dict:
-    """把 inheritsFrom 链合并成一个可直接使用的版本描述。"""
+    """Merge the inheritsFrom chain into one directly usable version description."""
     merged = dict(parent)
     merged.update({k: v for k, v in child.items()
                    if k not in ("libraries", "arguments")})

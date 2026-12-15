@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Maven 坐标解析与解析到文件。NeoForge 的 processor 完全依赖这一层。"""
+"""Maven coordinate parsing and resolution to files. NeoForge processors depend on this layer entirely."""
 from __future__ import annotations
 
 import re
@@ -29,7 +29,7 @@ class Coord:
     def parse(cls, text: str) -> "Coord":
         m = _COORD.match(text.strip())
         if not m:
-            raise ValueError(f"无法解析 Maven 坐标：{text}")
+            raise ValueError(f"cannot parse Maven coordinate: {text}")
         return cls(m["group"], m["artifact"], m["version"], m["classifier"], m["ext"] or "jar")
 
     @property
@@ -44,7 +44,7 @@ class Coord:
 
 
 def ensure_maven(coord: Coord, dl: Downloader, skip: set[str] | None = None) -> Path:
-    """把坐标落盘到 libraries/，返回本地路径。"""
+    """Resolve a coordinate into libraries/, returning the local path."""
     rel = coord.path
     dest = Paths.libraries / rel
     if skip and rel in skip:
@@ -57,7 +57,7 @@ def ensure_maven(coord: Coord, dl: Downloader, skip: set[str] | None = None) -> 
 
 
 def jar_main_class(jar: Path) -> str | None:
-    """读 MANIFEST 里的 Main-Class，processor 靠它确定入口。"""
+    """Read Main-Class from the MANIFEST; processors rely on it for the entry point."""
     try:
         with zipfile.ZipFile(jar) as zf:
             raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")

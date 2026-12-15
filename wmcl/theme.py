@@ -1,24 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""把 noctalia 的配色接进 WMCL。
+"""Wire noctalia colors into WMCL.
 
-noctalia（v5）负责算颜色：壁纸取色、社区 palette、自定义 palette 都行。
-WMCL 不去猜它内部怎么算，只读它**渲染出来的**一个 JSON，把 7 个角色
-（标题/强调/成功/警告/错误/次要文字/正文）换成对应颜色。
+noctalia (v5) computes colors: wallpaper extraction, community palettes or custom
+ones. WMCL does not guess how it works; it reads one JSON that noctalia renders and
+maps 7 roles (title/accent/success/warn/error/muted/body) onto colors.
 
-WMCL 认两种 JSON：
+WMCL accepts two JSON shapes:
 
-1) 扁平角色表（推荐）：noctalia 模板直接渲染出来，见 contrib/noctalia/。
-   {"title": "#89b4fa", "ok": "#a6e3a1", "warn": "#f9e2af", ...}
-   角色名也可以写 noctalia 的角色名（primary / error / on_surface …），
-   会按 _ALIAS 折过来。
+1) a flat role table (recommended): rendered by the noctalia template, see
+   contrib/noctalia/. Role names may use noctalia names (primary / error / on_surface
+   ...) and are folded through _ALIAS.
 
-2) noctalia 自己的 palette JSON（~/.config/noctalia/palettes/<Name>.json）：
-   {"dark": {"mPrimary": …, "terminal": {"normal": {...}}}, "light": {...}}
-   有 terminal 就优先用 terminal 的 ANSI 色（本来就是给终端调的），
-   没有就从 mPrimary / mError / mOutline 这些角色里挑。
+2) noctalias own palette JSON (~/.config/noctalia/palettes/<Name>.json): uses the
+   terminal ANSI colors when terminal exists (they were tuned for a terminal anyway),
+   otherwise picks from mPrimary / mError / mOutline.
 
-读盘失败不抛异常：返回空表 + 一句错误，界面退回内置配色继续跑。
+Read failures never raise: return an empty table plus one error string and the UI
+falls back to built-in colors.
 """
 from __future__ import annotations
 
@@ -64,7 +63,7 @@ _FIELD = {
 
 _HEX = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})([0-9a-fA-F]{2})?$")
 
-_state: dict = {"kind": "builtin", "name": "内置", "path": None, "error": None}
+_state: dict = {"kind": "builtin", "name": "built-in", "path": None, "error": None}
 _cache: dict = {"key": None, "roles": {}, "error": None}
 
 
@@ -94,7 +93,7 @@ def _rgb(value) -> tuple[int, int, int] | None:
 
 
 def _shift(rgb: tuple[int, int, int], amount: int) -> tuple[int, int, int]:
-    """整体加减亮度（amount 为 -100..100 的百分比），用来把 warn 和 ok 拉开。"""
+    """Shift lightness overall (amount is a -100..100 percentage) to separate warn from ok."""
     f = 1 + amount / 100.0
     return tuple(max(0, min(255, int(c * f))) for c in rgb)
 
@@ -181,19 +180,19 @@ def spec(settings: dict | None) -> tuple[str, Path | None]:
     """settings.theme → (kind, path)。kind: builtin | noctalia | file。"""
     raw = str((settings or {}).get("theme") or "default").strip()
     low = raw.lower()
-    if low in ("", "default", "builtin", "none", "off", "内置"):
+    if low in ("", "default", "builtin", "none", "off", "built-in"):
         return "builtin", None
-    if low in ("noctalia", "auto", "follow", "跟随"):
+    if low in ("noctalia", "auto", "follow", "following"):
         return "noctalia", default_path()
     return "file", Path(os.path.expanduser(raw))
 
 
 def _read(path: Path, mode: str) -> tuple[dict, str | None]:
-    """带 mtime/size 缓存：界面每帧都会问，不能每帧都读盘解析。"""
+    """Cached by mtime/size: the UI asks every frame and must not re-read the file each time."""
     try:
         st = path.stat()
     except OSError:
-        _cache.update(key=None, roles={}, error=f"找不到主题文件 {path}")
+        _cache.update(key=None, roles={}, error=f"theme file not found: {path}")
         return {}, _cache["error"]
     key = (str(path), st.st_mtime_ns, st.st_size, mode)
     if _cache["key"] == key:
@@ -204,24 +203,24 @@ def _read(path: Path, mode: str) -> tuple[dict, str | None]:
         text = path.read_text("utf-8")
         roles = parse(json.loads(text))
         if not roles:
-            error = "主题文件里没有可识别的颜色角色"
+            error = "no recognizable color roles in the theme file"
     except OSError as exc:
-        error = f"读不了主题文件：{exc}"
+        error = f"cannot read the theme file: {exc}"
     except ValueError as exc:
-        error = f"主题文件不是合法 JSON：{exc}"
+        error = f"theme file is not valid JSON: {exc}"
     _cache.update(key=key, roles=roles, error=error)
     return roles, error
 
 
 # ---------------------------------------------------------------- 对外
 def apply(settings: dict | None = None) -> dict:
-    """按 settings.theme 换配色，返回状态（给界面显示用）。"""
+    """Apply settings.theme and return its state (for the UI to display)."""
     global _state
     kind, path = spec(settings)
     mode = str((settings or {}).get("theme_mode") or "dark").strip().lower()
     if kind == "builtin":
         ansi.set_palette(None)
-        _state = {"kind": "builtin", "name": "内置", "path": None, "error": None}
+        _state = {"kind": "builtin", "name": "built-in", "path": None, "error": None}
         return dict(_state)
     roles, error = _read(path, mode)
     ansi.set_palette(roles or None)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""命令行入口：python -m wmcl <命令>。"""
+"""CLI entry point: python -m wmcl <command>."""
 from __future__ import annotations
 
 import argparse
@@ -22,7 +22,7 @@ from .install import install_vanilla
 
 
 def _pad(s: str, width: int) -> str:
-    """按终端显示宽度补空格（中文算 2 列）。"""
+    """Pad to terminal display width (CJK counts as two columns)."""
     w = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
     return s + " " * max(0, width - w)
 
@@ -36,10 +36,12 @@ _last_paint = [0.0]
 
 
 def _bar(done: int, total: int, name: str) -> None:
-    """单行进度。tty 里用 \\r 原地覆盖；重定向到日志时按 10% 档位一行一行打。
+    """Single-line progress. On a tty redraw in place with \\r; when piped to a
+    log, print one line per 10% step.
 
-    注意：不能再用 done>=total 当「收尾换行」的判据 —— 有些任务没有 size，
-    total 会比真实字节小，那样每下完一个文件都会误判成结束，刷出一整屏 100%。
+    Note: done >= total is not a reliable end marker -- some tasks carry no
+    size, so total can be smaller than the real byte count and every finished
+    file would look like the end, spamming a screen of 100%.
     """
     if not total:
         return
@@ -61,7 +63,7 @@ def _bar(done: int, total: int, name: str) -> None:
 
 
 def _bar_end() -> None:
-    """一批下载收尾：tty 里补一个换行，别让后面的统计行粘在进度条上。"""
+    """Wrap up a batch: on a tty print a newline so stats do not glue to the bar."""
     import sys
     _bar._last = -1
     _last_paint[0] = 0.0
@@ -72,7 +74,7 @@ def _bar_end() -> None:
 def cmd_versions(args) -> int:
     meta, _ = _meta(args)
     rel = meta.release_versions()
-    print(f"最新正式版：{meta.manifest()['latest']['release']}")
+    print(f"Latest release: {meta.manifest()['latest']['release']}")
     for v in rel[: args.limit]:
         print(f"  {v['id']:<14} {v['type']:<8} {v['releaseTime'][:10]}")
     return 0
@@ -81,11 +83,11 @@ def cmd_versions(args) -> int:
 def cmd_list(args) -> int:
     rows = Meta(Downloader()).installed()
     if not rows:
-        print("还没有安装任何版本")
+        print("No versions installed yet")
         return 0
     for r in rows:
         tag = r["inheritsFrom"] or "vanilla"
-        print(f"  {r['id']:<34} 基于 {tag:<16} {'jar✓' if r['jar'] else 'jar-'}")
+        print(f"  {r['id']:<34} based on {tag:<16} {'jar✓' if r['jar'] else 'jar-'}")
     return 0
 
 
@@ -101,7 +103,7 @@ def cmd_fabric(args) -> int:
     if not loader or loader == "latest":
         data = meta.fabric_loaders(args.mc)
         loader = data[0]["loader"]["version"]
-        print(f"使用最新 Fabric loader {loader}")
+        print(f"Using latest Fabric loader {loader}")
     install_fabric(args.mc, loader, dl, meta, progress=_bar)
     return 0
 
@@ -112,17 +114,17 @@ def cmd_neoforge(args) -> int:
     if not ver or ver == "latest":
         data = meta.neoforge_versions(args.mc)
         if not data:
-            print("拿不到 NeoForge 版本列表，请显式指定版本号")
+            print("NeoForge version list unavailable; pass an explicit version")
             return 2
         ver = data[-1]["version"]
-        print(f"使用最新 NeoForge {ver}")
+        print(f"Using latest NeoForge {ver}")
     settings = config.load_settings()
     mc_version = meta.version_json(args.mc)
     need = required_major(mc_version)
     java = ensure_java(settings, mc_version, dl)
-    print(f"使用 Java：{java}（{java_major(java)}，该版本要求 {need}）")
+    print(f"Using Java: {java} ({java_major(java)}; this version needs {need})")
     if need and java_major(java) < need:
-        raise RuntimeError(f"Java 版本不足：需要 {need}，当前 {java_major(java)}")
+        raise RuntimeError(f"Java too old: need {need}, have {java_major(java)}")
     install_neoforge(args.mc, ver, java, dl, meta, progress=_bar)
     return 0
 
@@ -134,25 +136,25 @@ def cmd_launch(args) -> int:
     if not (Paths.versions / ver_id / f"{ver_id}.json").exists():
         if instance_cfg.path(inst_dir).exists():
             # 实例在、版本不在：多半是改名/手改配置把 version 写成了目录名
-            print(f"实例 {inst_dir} 的版本丢了：配置里指向 {ver_id}，"
-                  f"但 versions/{ver_id}/{ver_id}.json 不存在")
-            print(f"修：wmcl instance set {inst_dir} --version <已装的版本 id>"
-                  f"（wmcl list 看已装版本）")
+            print(f"Instance {inst_dir} points at a missing version: config says {ver_id}, "
+                  f"but versions/{ver_id}/{ver_id}.json does not exist")
+            print(f"Fix: wmcl instance set {inst_dir} --version <installed id>"
+                  f" (wmcl list shows installed versions)")
         else:
-            print(f"实例/版本不存在：{args.version}（找 versions/{ver_id}/{ver_id}.json）")
-            print("已装版本：wmcl list        现有实例：wmcl instance list")
+            print(f"Instance/version not found: {args.version} (looked for versions/{ver_id}/{ver_id}.json)")
+            print("Installed versions: wmcl list        Existing instances: wmcl instance list")
         return 2
     # 没有已验证所有权的账号就不启动：不做任何「离线身份」兜底。
     account = auth.active_account()
     if account is None:
-        print("未登录，不能启动。先跑：wmcl login")
-        print("（本启动器只提供微软账号登录路径，没有离线/本地用户名启动）")
+        print("Not signed in; cannot launch. Run: wmcl login")
+        print("(This launcher only supports Microsoft accounts; no offline or local-username launch.)")
         return 3
     try:
         account = auth.ensure_fresh(account)
     except auth.AuthError as exc:
-        print(f"账号令牌不可用：{exc}")
-        print(f"重新登录：wmcl login   （账号 {account.get('name') or account.get('uuid')}）")
+        print(f"Account token unusable: {exc}")
+        print(f"Sign in again: wmcl login   (account {account.get('name') or account.get('uuid')})")
         return 3
     return launch(args.version, meta, settings, account=account,
                   width=args.width, height=args.height)
@@ -167,9 +169,9 @@ def cmd_login(args) -> int:
         print(exc)
         return 2
     if source == "env":
-        print(f"  client_id 来自环境变量 {auth.CLIENT_ID_ENV}")
+        print(f"  client_id from environment {auth.CLIENT_ID_ENV}")
     elif source == "builtin":
-        print("  client_id 来自内置值（混淆存储，实验性；可在 Azure 侧随时吊销）")
+        print("  client_id from the built-in value (obfuscated, experimental; revoke it on Azure anytime)")
     auth.login(client_id)
     return 0
 
@@ -177,12 +179,12 @@ def cmd_login(args) -> int:
 def cmd_accounts(args) -> int:
     store = auth.load_store()
     if not store["accounts"]:
-        print("还没有账号，先跑：wmcl login")
+        print("No accounts yet. Run: wmcl login")
         return 0
     for a in store["accounts"]:
         mark = "*" if a["uuid"] == store.get("active") else " "
         print(f" {mark} {a['name']:<18} {a['uuid']}  {auth.token_state(a)}")
-    print("\n* 为当前使用账号；wmcl switch <名字> 切换")
+    print("\n* = current account; wmcl switch <name> to switch")
     return 0
 
 
@@ -191,10 +193,10 @@ def cmd_switch(args) -> int:
     hit = [a for a in store["accounts"]
            if a["uuid"] == args.who or a["name"].lower() == args.who.lower()]
     if not hit:
-        print(f"没有找到账号：{args.who}")
+        print(f"No such account: {args.who}")
         return 2
     auth.set_active(hit[0]["uuid"])
-    print(f"已切换到 {hit[0]['name']}")
+    print(f"Switched to {hit[0]['name']}")
     return 0
 
 
@@ -205,21 +207,21 @@ def cmd_logout(args) -> int:
         hit = [a for a in store["accounts"]
                if a["uuid"] == target or a["name"].lower() == target.lower()]
         if not hit:
-            print(f"没有找到账号：{target}")
+            print(f"No such account: {target}")
             return 2
         auth.remove(hit[0]["uuid"])
-        print(f"已删除 {hit[0]['name']}")
+        print(f"Removed {hit[0]['name']}")
     else:
         for a in store["accounts"]:
             auth.remove(a["uuid"])
-        print("已删除全部本地账号")
+        print("Removed all local accounts")
     return 0
 
 
 # ---------------------------------------------------------------- 实例配置
 
 def cmd_instance(args) -> int:
-    """`wmcl instance` 子命令分发：list / new / rm / rename / clone / show / edit / set。"""
+    """Dispatch `wmcl instance` subcommands: list / new / rm / rename / clone / show / edit / set."""
     if args.action == "list":
         return _instance_list()
     if args.action == "new":
@@ -228,9 +230,9 @@ def cmd_instance(args) -> int:
     vid = args.vid
     if not (Paths.instances / vid).exists():
         if (Paths.versions / vid / f"{vid}.json").exists():
-            print(f"还没有名为 {vid} 的实例；wmcl instance new {vid} 可直接建一个")
+            print(f"No instance named {vid}; wmcl instance new {vid} would create one")
         else:
-            print(f"实例不存在：{vid}（先安装对应版本）")
+            print(f"No such instance: {vid} (install the matching version first)")
         return 2
 
     handler = {
@@ -247,32 +249,32 @@ def cmd_instance(args) -> int:
 def _instance_list() -> int:
     rows = instance_cfg.list_all()
     if not rows:
-        print("还没有实例：wmcl install <版本> 会自动建一个")
+        print("No instances yet: wmcl install <version> creates one automatically")
         return 0
-    print("  " + _pad("实例目录", 26) + _pad("版本", 22) + _pad("显示名", 16) + "内存")
+    print("  " + _pad("Folder", 26) + _pad("Version", 22) + _pad("Name", 16) + "Memory")
     for r in rows:
         inst = instance_cfg.load(r["dir"])
         lo, hi = inst.get("memory_min"), inst.get("memory_max")
-        mem = f"{lo or '?'}~{hi or '?'}M" if (lo or hi) else "全局"
+        mem = f"{lo or '?'}~{hi or '?'}M" if (lo or hi) else "global"
         # 版本目录被人删过就标出来，不然启动时才莫名其妙失败
         has_ver = (Paths.versions / r["version"] / f"{r['version']}.json").exists()
         print("  " + _pad(r["dir"], 26) + _pad(r["version"], 22)
-              + _pad(r["name"], 16) + mem + ("" if has_ver else "  ← 版本不存在"))
+              + _pad(r["name"], 16) + mem + ("" if has_ver else "  <- version missing"))
     return 0
 
 
 def _instance_new(args) -> int:
     if not args.vid:
-        print("用法：wmcl instance new <版本 id> [实例名]")
-        print("例如：wmcl instance new 1.21.1 生存服")
+        print("Usage: wmcl instance new <version id> [name]")
+        print("Example: wmcl instance new 1.21.1 survival")
         return 2
     try:
         p = instance_cfg.new(args.vid, args.inst_name)
     except (FileNotFoundError, FileExistsError, ValueError) as exc:
         print(exc)
         return 2
-    print(f"实例已创建：{p}")
-    print(f"启动：python3 -m wmcl launch {p.parent.name}")
+    print(f"Instance created: {p}")
+    print(f"Launch: python3 -m wmcl launch {p.parent.name}")
     return 0
 
 
@@ -281,38 +283,38 @@ def _instance_rm(vid: str, args) -> int:
         mb = instance_cfg.size_of(vid) / 1024 / 1024
     except OSError:
         mb = 0
-    print(f"实例 {vid} 占用 {mb:.1f} MB（含存档/mods/日志，删了不进回收站）")
+    print(f"Instance {vid} uses {mb:.1f} MB (saves/mods/logs included; deletion is permanent)")
     if not args.yes:
         if not sys.stdin.isatty():
-            print("非交互环境请加 --yes")
+            print("Non-interactive shell: add --yes")
             return 2
         try:
-            ans = input(f"确认删除 {vid}？输入 yes 继续：")
+            ans = input(f"Delete {vid}? Type yes to continue: ")
         except EOFError:
             return 2
         if ans.strip().lower() != "yes":
-            print("已取消")
+            print("Cancelled")
             return 1
     try:
         instance_cfg.remove(vid)
     except (FileNotFoundError, OSError) as exc:
         print(exc)
         return 2
-    print(f"已删除实例 {vid}")
+    print(f"Deleted instance {vid}")
     return 0
 
 
 def _instance_rename(vid: str, args) -> int:
     new = args.inst_name or args.name
     if not new:
-        print("用法：wmcl instance rename <旧实例名> <新实例名>")
+        print("Usage: wmcl instance rename <old> <new>")
         return 2
     try:
         p = instance_cfg.rename(vid, new)
     except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
         print(exc)
         return 2
-    print(f"已改名为 {p.name}（版本 {instance_cfg.version_of(p.name)}）")
+    print(f"Renamed to {p.name} (version {instance_cfg.version_of(p.name)})")
     return 0
 
 
@@ -323,15 +325,15 @@ def _instance_clone(vid: str, args) -> int:
     except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
         print(exc)
         return 2
-    print(f"已复制到 {p.name}（版本 {instance_cfg.version_of(p.name)}）")
+    print(f"Copied to {p.name} (version {instance_cfg.version_of(p.name)})")
     return 0
 
 
 def _instance_show(vid: str, args) -> int:
     data = instance_cfg.load(vid)
-    print(f"配置文件：{instance_cfg.path(vid)}")
+    print(f"Config file: {instance_cfg.path(vid)}")
     print(json.dumps(data, ensure_ascii=False, indent=2) if data
-          else "(尚未创建；wmcl instance edit 会生成)")
+          else "(not created yet; wmcl instance edit creates it)")
     return 0
 
 
@@ -343,12 +345,12 @@ def _instance_edit(vid: str, args) -> int:
 
 
 def _instance_set(vid: str, args) -> int:
-    """改单个字段：版本 / 显示名 / 内存 / 额外 JVM / 环境变量 / Java / 窗口。"""
+    """Change one field: version / name / memory / extra JVM / env / Java / window."""
     data = instance_cfg.load(vid)
     if args.ver:
         v = args.ver.strip()
         if not (Paths.versions / v / f"{v}.json").exists():
-            print(f"版本 {v} 还没装（wmcl list 看已装版本）")
+            print(f"Version {v} is not installed (see wmcl list)")
             return 2
         data["version"] = v
     if args.name:
@@ -372,7 +374,7 @@ def _instance_set(vid: str, args) -> int:
     if args.height:
         data["height"] = args.height
     path = instance_cfg.save(vid, data)
-    print(f"已写入 {path}")
+    print(f"Wrote {path}")
     return 0
 
 
@@ -406,101 +408,102 @@ def cmd_tui(args) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """全部子命令的参数定义集中在这里；加一个命令只改这一处，main 保持短。"""
+    """All subcommand definitions live here; adding a command touches only this block."""
     p = argparse.ArgumentParser(prog="wmcl",
-                                description="WMCL — 第三方 Minecraft: Java Edition 启动器（零依赖，BMCLAPI 优先）")
+                                description="WMCL - third-party Minecraft: Java Edition launcher (zero deps, BMCLAPI first)")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}（WMCL）")
     p.add_argument("--source", default=None, choices=["mirror", "official"],
-                   help="下载源；默认读 settings.json")
+                   help="download source; defaults to settings.json")
     sub = p.add_subparsers(dest="cmd", required=False)
     p.set_defaults(func=cmd_tui)          # wmcl 裸跑 = 直接进 TUI
 
-    s = sub.add_parser("versions", help="列出可安装的原版版本")
+    s = sub.add_parser("versions", help="list installable vanilla versions")
     s.add_argument("--limit", type=int, default=20)
     s.set_defaults(func=cmd_versions)
 
-    s = sub.add_parser("list", help="列出已安装版本")
+    s = sub.add_parser("list", help="list installed versions")
     s.set_defaults(func=cmd_list)
 
-    s = sub.add_parser("install", help="安装原版")
+    s = sub.add_parser("install", help="install vanilla")
     s.add_argument("version")
     s.set_defaults(func=cmd_install)
 
-    s = sub.add_parser("fabric", help="安装 Fabric")
+    s = sub.add_parser("fabric", help="install Fabric")
     s.add_argument("mc")
     s.add_argument("loader", nargs="?", default="latest")
     s.set_defaults(func=cmd_fabric)
 
-    s = sub.add_parser("neoforge", help="安装 NeoForge")
+    s = sub.add_parser("neoforge", help="install NeoForge")
     s.add_argument("mc")
     s.add_argument("version", nargs="?", default="latest")
     s.set_defaults(func=cmd_neoforge)
 
-    s = sub.add_parser("launch", help="启动某个版本")
+    s = sub.add_parser("launch", help="launch a version")
     s.add_argument("version")
     s.add_argument("--width", type=int, default=None)
     s.add_argument("--height", type=int, default=None)
     s.set_defaults(func=cmd_launch)
 
-    s = sub.add_parser("login", help="微软正版登录（设备码流程）")
-    s.add_argument("--client-id", default=None, help="Azure 应用 client_id")
+    s = sub.add_parser("login", help="Microsoft sign-in (device code flow)")
+    s.add_argument("--client-id", default=None, help="Azure app client_id")
     s.set_defaults(func=cmd_login)
 
-    s = sub.add_parser("accounts", help="列出本地账号")
+    s = sub.add_parser("accounts", help="list local accounts")
     s.set_defaults(func=cmd_accounts)
 
-    s = sub.add_parser("switch", help="切换当前账号")
-    s.add_argument("who", help="账号名或 uuid")
+    s = sub.add_parser("switch", help="switch the current account")
+    s.add_argument("who", help="account name or uuid")
     s.set_defaults(func=cmd_switch)
 
-    s = sub.add_parser("logout", help="删除本地账号")
-    s.add_argument("who", nargs="?", default=None, help="不填则删除全部")
+    s = sub.add_parser("logout", help="remove a local account")
+    s.add_argument("who", nargs="?", default=None, help="omit to remove all")
     s.set_defaults(func=cmd_logout)
 
-    s = sub.add_parser("tui", help="终端界面（默认，裸跑 wmcl 就是它）")
+    s = sub.add_parser("tui", help="terminal UI (default; bare wmcl runs this)")
     s.set_defaults(func=cmd_tui)
 
-    s = sub.add_parser("settings", help="全局设置：show 打印，edit 用 $EDITOR 打开")
+    s = sub.add_parser("settings", help="global settings: show prints, edit opens $EDITOR")
     s.add_argument("action", nargs="?", default="show", choices=["show", "edit", "path"])
     s.set_defaults(func=cmd_settings)
 
-    s = sub.add_parser("doctor", help="环境体检：内存/Java/库/磁盘/Wayland")
-    s.add_argument("vid", nargs="?", default=None, help="只体检某个实例")
+    s = sub.add_parser("doctor", help="environment check: memory/Java/libraries/disk/Wayland")
+    s.add_argument("vid", nargs="?", default=None, help="check only this instance")
     s.set_defaults(func=cmd_doctor)
 
-    s = sub.add_parser("crash", help="摘要最近一次崩溃日志")
+    s = sub.add_parser("crash", help="summarize the latest crash log")
     s.add_argument("vid", nargs="?", default=None)
-    s.add_argument("--full", action="store_true", help="同时打印原始内容")
+    s.add_argument("--full", action="store_true", help="also print the raw content")
     s.set_defaults(func=cmd_crash)
 
-    s = sub.add_parser("instance", help="实例管理：新建/改名/复制/删除、内存/JVM参数/Java")
+    s = sub.add_parser("instance", help="instance management: new/rename/clone/remove, memory/JVM/Java")
     s.add_argument("action", choices=["list", "new", "show", "edit", "set", "rename",
                                       "rm", "clone"])
     s.add_argument("vid", nargs="?", default="",
-                   help="new 时是版本 id，其余动作是实例目录名")
+                   help="version id for new; instance folder for other actions")
     s.add_argument("inst_name", nargs="?", default=None,
-                   help="new 时的实例目录名 / rename 时的新名字，省略自动取 <版本id>")
+                   help="folder name for new / new name for rename; defaults to <version id>")
     s.add_argument("--name", default=None)
-    s.add_argument("--mem", default=None, help="最小:最大 MB，例如 1024:4096")
+    s.add_argument("--mem", default=None, help="min:max MB, e.g. 1024:4096")
     s.add_argument("--extra-jvm", dest="extra_jvm", default=None,
-                   help="额外 JVM 参数（追加到全局 jvm_args 后面）")
+                   help="extra JVM args (appended after global jvm_args)")
     s.add_argument("--env", default=None, help="KEY=VALUE,KEY2=VALUE2")
     s.add_argument("--java", default=None)
     s.add_argument("--width", type=int, default=None)
     s.add_argument("--height", type=int, default=None)
     s.add_argument("--version", dest="ver", default=None,
-                   help="set 时改版本指向（必须已安装，wmcl list 可查）")
-    s.add_argument("--yes", action="store_true", help="rm 时跳过确认")
+                   help="new version target for set (must be installed; see wmcl list)")
+    s.add_argument("--yes", action="store_true", help="skip confirmation for rm")
     s.set_defaults(func=cmd_instance)
 
     return p
 
 
 def _normalize_argv(raw: list[str]) -> list[str]:
-    """把 `--extra-jvm "-Xss4m ..."` 折成 `--extra-jvm=...`。
+    """Fold `--extra-jvm "-Xss4m ..."` into `--extra-jvm=...`.
 
-    后面那一串必然以 - 开头，argparse 会把它们当成新选项，这里先粘起来。
+    The tail after the flag starts with -, which argparse would treat as new
+    options; glue it onto the flag here.
     """
     fixed: list[str] = []
     i = 0
@@ -523,8 +526,8 @@ def main(argv: list[str] | None = None) -> int:
     if created:
         os.environ["WMCL_FIRST_RUN"] = "1"
         if args.func is not cmd_tui:      # 进 TUI 就不在备屏外面刷这几行，界面里有提示
-            print(f"[info] 首次运行，已创建全局设置：{created}")
-            print("       内存 / JVM / env 想调就改这里，不改也能直接用。")
+            print(f"[info] first run, created global settings: {created}")
+            print("       memory / JVM / env are tunable here; defaults work as-is.")
     if args.source is None:
         args.source = config.load_settings().get("source", "mirror")
     try:
@@ -540,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
     except KeyboardInterrupt:
-        print("\n已中断")
+        print("\nInterrupted")
         return 130
 
 

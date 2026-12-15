@@ -31,6 +31,152 @@ Contact: **gzmn@vip.qq.com**
 
 ---
 
+## v1.22.0 改了什么（文案全英文化 + 删掉备用屏隔离）
+
+### 文案：界面、CLI、报错、docstring 全英文
+
+`wmcl/text.py` 是唯一文案源（170 条），界面本来就只有英文；这轮把余下的中文字面量补齐：
+`cli`（argparse 的 help/description）、`auth`（XSTS 错误表、403/429、`token_state` 标签）、
+`doctor`、`install`、`crash`、`java`、`launch`、`meta`、`instance`、`net`、`loaders`、`theme`、
+`skin`、`maven`、`rules`、`_cid`、`config`、`logpipe`、`ansi`、`tui`（含全部 docstring）。
+
+约定：**代码注释（`#`）保留中文**，字符串常量与 docstring 一律英文。扫描口径按 AST 取
+`Constant(str)`，非注释行零 CJK 才算通过：
+
+```bash
+python3 - <<'EOF'
+import ast,pathlib,re
+CJK=re.compile('[\u4e00-\u9fff]')
+for p in sorted(pathlib.Path("wmcl").glob("*.py")):
+    for n in ast.walk(ast.parse(p.read_text())):
+        if isinstance(n,ast.Constant) and isinstance(n.value,str) and CJK.search(n.value):
+            print(p.name, n.lineno, n.value[:40])
+EOF
+```
+
+测试里断言旧中文文案的几处（`accounts_store` / `auth_throttle` / `instance_defaults` /
+`theme` / `verify`）同步改成英文子串断言。
+
+### 删掉「挂起终端 + 备用屏隔离」这条老路
+
+v1.20.1 那套 `isolate_logs` / `keep_alt` 已被 v1.21.0 的日志页取代，两条路并存只会让
+`Term` 的状态机多出一个分支。现在：
+
+- `Term.suspend()` 回到单路径：发 `?25h`、离开 `?1049`、恢复 termios。文件管理器（yazi /
+  ranger / lf / mc / nnn / vifm）和 `$EDITOR` 自己的 `?1049h/l` 不会再嵌套；
+- `resume()` 也只剩「进备用屏 + 擦干净」一条；
+- `tui.external()` 不再读 `isolate_logs`，`act_launch()` 只剩「后台拉起 + 进日志页」，
+  `game_log_in_tui=false` 的回退分支删除；
+- `config.DEFAULTS` 与 `SETTINGS_KEYS` 去掉 `isolate_logs`、`game_log_in_tui`；旧
+  `settings.json` 里残留这两个键会被 `load_settings()` 直接忽略，不用手工清；
+- `tests/test_term_alt.py` 随特性删除，`clear_on_exit`（默认 `false`）保留，只用于少数
+  需要抹掉主屏的场景。
+
+## v1.21.0 改了什么（游戏日志进 TUI）
+
+### 为什么
+
+上一版把日志赶进备用屏，退出时一擦就干净了——但代价是**看不了**：备用屏没有回滚缓冲，
+`Saving chunks` 里夹着的 `ERROR` 一闪即逝，崩了只能去翻 `logs/latest.log`。
+
+正解不是「怎么把终端擦干净」，而是**根本不让子进程碰终端**。
+
+### 做法
+
+`wmcl/logpipe.py`：`Popen(stdout=PIPE, stderr=STDOUT, bufsize=0)` + 一个读线程，
+按行灌进 list（`MAX_LINES=4000`，超了从头部批量删）。
+
+```python
+g = GameLog([sys.executable, "-m", "wmcl", "launch", dir], env=env, cwd=ROOT)
+g.rev        # 每次追加自增，界面比对它决定要不要重绘
+g.window(n)  # 取尾部 n 行；不整份复制
+g.alive / g.rc / g.elapsed()
+```
+
+细节都在收的时候处理掉了：
+
+- **`\r` 和 `\n` 都算断行**。安装进度条那种原地重画的东西于是变成一条条独立行，5% 和 100%
+  不会叠在一起。副作用是进度会占几行——可接受，比留在屏幕上乱窜强。
+- **剥 ANSI**：子进程的颜色不可信（管道里 log4j 也不带色），颜色统一由界面按级别上：
+  `ERROR`/`FATAL`/`Exception` → 红色，`WARN` → 黄色，其余原色。
+- **子进程不再是 tty**，所以 `wmcl` 自己的进度条走 `isatty()` 的假分支——每 10% 打一行，
+  正好适合纵向滚动。
+
+界面上：`⏎` 不再挂起终端，而是 `start_game()` 后台拉起并直接进日志页。
+
+```
+╭─ Game log · 生存服 ────────────────────────────────────────── run 0:12 ──╮
+│ [12:00:00] [main/INFO]: Loading Minecraft 1.21.1 with NeoForge 26.2     │
+│ [12:00:02] [Render thread/INFO]: OpenGL debug message, id=...           │
+│ [12:00:09] [main/ERROR]: Failed to load mod X                           │
+╰─────────────────────────────────────────────────────────────────────────╯
+ ↑↓ scroll  PgUp/PgDn page  f follow  h back  q quit
+```
+
+- 跟尾（`follow`）默认开：新日志来了自动滚到底；
+- 往上翻一下自动 `follow=false`，`f` 切回来，`End` 也回尾；
+- `h` 回主界面，`q` 退出程序；
+- 框右上角是状态：`run 0:12` 跑着 / `exit 0` 已退出；
+- 主界面右栏「Instance」框角也带同一个状态，中栏底栏加了 `g log`。
+
+### 不挂终端了，运行中的 TUI 也能用
+
+`run()` 的轮询从固定 0.5s 改成「有游戏在跑就 0.15s」，每帧 `_pump_game()` 比一次 `rev`，
+有新增才 `scr.invalidate()`。所以游戏窗口在前台跑着，切回终端按 `g` 照样能看实时日志，
+不会卡在一个同步 `subprocess.call` 里。
+
+### 退出与配置
+
+`q` 退出界面**不杀游戏**：`wmcl launch` 是独立进程，父进程退出后 Java 照常跑；这里只把管道
+读端关掉，Java 对 EPIPE 是静默的。
+
+日志只有一条路径：进 TUI。`game_log_in_tui` 与 `isolate_logs` 这两个开关在 v1.22.0 已删除。
+
+## v1.20.1 改了什么（清屏只针对游戏日志）
+
+### 问题
+
+v1.19.18 的清屏是「退出时把主屏擦掉」(`2J`)。它确实让提示符回到顶行，但顺带把**用户的 shell
+历史**也擦了——你要的只是「游戏日志别糊在提示符上」，不是把整块屏重置。
+
+### 做法：把日志关进备用屏
+
+以前 `external()`（启动游戏、安装、拉版本）是 `suspend()` **退出**备用屏 → 子进程在**主屏**上
+刷日志 → 退出 wmcl 时 `2J` 去补。日志本来就不该落在主屏上。
+
+现在 `Term.suspend(keep_alt=True)`：**不离开备用屏**，只把备用屏清一遍把光标丢回 (1,1)，
+子进程的所有输出（Java 的 `Saving chunks`、安装进度）都写在备用屏里。回来时
+`resume()` 擦掉这块备用屏继续画界面；退出 wmcl 才 `?1049l` 切回主屏——主屏从头到尾没被
+写过一个字节，shell 历史、上一条命令的输出、你的 `git status` 全都在原位。
+
+```python
+# ansi.Term
+def suspend(self, keep_alt=False):   # keep_alt=True：留在 1049，只 2J+H
+    write("\x1b[?25h")
+    if self._alt:
+        if keep_alt: write("\x1b[2J\x1b[H")
+        else:        write("\x1b[?1049l"); self._alt = False
+```
+
+`resume()` 判断 `self._alt`：还在备用屏就只擦不复位，避免第二次 `?1049h` 覆盖掉光标保存点
+（那会让 `?1049l` 恢复到错误行）。
+
+### 配置
+
+`settings.json` 新增 `isolate_logs`（默认 `true`）：
+
+- `true`：日志隔离在备用屏，退出回到干净的 shell。**日志不会进 scrollback**（备用屏没有回滚
+  缓冲），想留存请看实例目录的 `logs/latest.log`，MC 自己会写。
+- `false`：退回 v1.19.18 行为，日志落在主屏、滚轮可翻；这时把 `clear_on_exit` 设 `true`
+  才能让提示符回到顶行。
+
+> v1.22.0 起整条 `keep_alt` / `isolate_logs` 路径已删除，本节仅作历史记录。
+
+`clear_on_exit` 默认从 `true` 改成 `false`——隔离开着的时候再清一次主屏纯属误伤。
+
+**例外**：文件管理器（`yazi`/`ranger`/`lf`/`mc`/`nnn`/`vifm`）仍走 `suspend()` 的旧路径。它们
+自己会切 `1049`，我们赖在备用屏里会被它们的 `?1049h/l` 嵌套，光标保存点就乱了。
+
 ## v1.20.0 改了什么（删掉双语，界面只留英文）
 
 i18n 那一套全删了：`ZH` 表、`detect()` 读 `LANG`、`settings.json` 的 `lang` 键、
@@ -126,6 +272,7 @@ tui.draw_hint_runs(x, y, runs)          # 画在任意 (x, y)，返回下一个�
 
 只擦不丢信息：子进程非 0 退出时，回界面后用一个 toast 报「游戏退出（码 1）」；异常崩溃不清屏，
 traceback 原样留在屏幕上。`settings.json` 新增 `clear_on_exit`（默认 `true`），想看日志就设 `false`。
+（v1.20.1 起默认改成 `false`，见上方「清屏只针对游戏日志」——主屏已经不脏，不需要这一下。）
 
 顺带修一个静默坑：子进程跑完等 q 之前先 `tcflush` 掉输入缓冲——原来启动阶段敲过的回车会立刻满足
 `os.read`，「等 q 回到界面」其实一秒都没等就闪回去了。
@@ -1107,7 +1254,6 @@ wmcl tui        # 等价的显式写法
   "height": 480,
   "jvm_args": [],
   "env": {},
-  "lang": "auto",
   "theme": "default",
   "columns": [1, 2, 2]
 }

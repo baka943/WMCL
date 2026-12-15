@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""下载层：镜像改写、SHA1 校验、断点续传、自适应并发、失败回退。
+"""Download layer: mirror rewriting, SHA1 verification, resume, adaptive concurrency, fallback.
 
-并发策略（v1.14）：
-    - 资源对象小、数量多（5000+ 个 10~50KB），瓶颈是「每个文件的往返延迟」，
-      所以并发数是唯一有效的旋钮；但镜像站对猛并发会限速/超时，
-      于是按「一波 N 个文件」测通量，慢了就退、快了就加（AIMD）。
-    - 并发固定 24（可用 WMCL_WORKERS 改），临时失败超过 10% 就自动退到 8：
-      按实时速率做自适应在这台机器上抖动太大，实测反而比固定并发慢。
-    - 排序：大文件先下，避免最后剩几个大文件把尾巴拖长。
-    - 校验：边写边算 sha1，不再下完再整文件读一遍（500MB 资源能省 500MB 读盘）。
-    - 4xx 直接换源，不做 3 次重试（以前一个 404 要白等 2.4s）。
+Concurrency policy (v1.14):
+    - Asset objects are small but numerous (5000+ of 10-50KB); the bottleneck is
+      per-file round-trip latency, so concurrency is the only effective knob. Mirrors
+      throttle aggressive concurrency, so throughput per wave of N files is measured
+      and the count backs off when slow, grows when fast (AIMD).
+    - Concurrency is pinned to 24 (override with WMCL_WORKERS); when transient
+      failures exceed 10% it drops to 8: rate-based adaptation jitters too much on
+      this machine and measured slower than a fixed count.
+    - Ordering: large files first, so a few big files do not stretch the tail.
+    - Verification: sha1 is computed while writing, no second full read afterwards
+      (saving 500MB of reads on a 500MB asset set).
+    - 4xx switches source immediately instead of three retries (a 404 used to
+      waste 2.4s).
 """
 from __future__ import annotations
 
@@ -43,13 +47,15 @@ MIN_WORKERS = 8
 
 
 class _KeepAlive:
-    """线程内的 HTTP/1.1 长连接池：同一台主机只握手一次，后面所有文件复用它。
+    """Per-thread HTTP/1.1 keep-alive pool: one handshake per host, reused by every file after.
 
-    资源对象是几千个 10~200KB 的小文件，原来的「每个文件 urlopen 一次」等于每个
-    文件都做一遍 TCP + TLS 握手（走代理还要 CONNECT），延迟占大头。实测同一批
-    对象同样 24 并发：每文件新建连接 3.0 文件/s，复用连接 5.5 文件/s。
+    Asset objects are thousands of 10-200KB files; the old "urlopen per file" meant a
+    TCP + TLS handshake (plus CONNECT through proxies) for each, dominating latency.
+    Measured on the same batch at 24 workers: 3.0 files/s with a new connection each,
+    5.5 files/s with reuse.
 
-    连接失效（服务端 close、代理断流、重定向换 host）就丢掉重建，不影响调用方。
+    When a connection dies (server close, proxy drop, redirect to another host) it is
+    dropped and rebuilt; callers see no difference.
     """
 
     def __init__(self, timeout: float, ua: str):
@@ -151,11 +157,11 @@ class _KeepAlive:
                 if resp.will_close:
                     pool.pop(key, None)
                 if not loc:
-                    raise DownloadError(f"重定向没有 Location：{url}")
+                    raise DownloadError(f"redirect without Location: {url}")
                 url = loc if loc.startswith("http") else f"{u.scheme}://{u.netloc}{loc}"
                 continue
             return url, resp
-        raise DownloadError(f"重定向太多：{url}")
+        raise DownloadError(f"too many redirects: {url}")
 
 
 class DownloadError(RuntimeError):
@@ -183,9 +189,9 @@ class Task:
 
 
 class Downloader:
-    """所有网络访问的唯一出口。mirror=True 时自动改写为国内镜像。
+    """The single exit for all network access. mirror=True rewrites to the domestic mirror.
 
-    workers=None 表示自适应并发；给具体数字就固定（JDK 那种大文件用 1）。
+    workers=None means adaptive concurrency; a number pins it (1 for big JDK downloads).
     """
 
     def __init__(self, mirror: bool = True, workers: int | None = None,
@@ -207,7 +213,7 @@ class Downloader:
 
     # ------------------------------------------------------------ 基础
     def mirrorize(self, url: str) -> list[str]:
-        """返回候选地址列表：镜像优先，原始地址兜底。"""
+        """Return candidate URLs: mirror first, original as fallback."""
         cands: list[str] = []
         if self.mirror:
             for src, dst in MIRROR_PREFIXES:
@@ -227,28 +233,28 @@ class Downloader:
 
     def get_bytes(self, url: str) -> bytes:
         last: Exception | None = None
-        for cand in self.mirrorize(url):
-            for attempt in range(self.retries):
-                try:
-                    with self._open(cand) as resp:
-                        return resp.read()
-                except urllib.error.HTTPError as exc:
-                    last = exc
-                    if exc.code in FATAL_CODES:
-                        break  # 这个源没有，立刻换下一个
-                    time.sleep(0.3 * (attempt + 1))
-                except Exception as exc:
-                    last = exc
-                    time.sleep(0.3 * (attempt + 1))
+        for attempt in range(3):
+            try:
+                with self._open(url) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                last = exc
+                if exc.code in FATAL_CODES:
+                    break  # 这个源没有，立刻换下一个
+                time.sleep(0.3 * (attempt + 1))
+            except Exception as exc:
+                last = exc
+                time.sleep(0.3 * (attempt + 1))
         fatal = isinstance(last, urllib.error.HTTPError) and last.code in FATAL_CODES
-        raise DownloadError(f"下载失败：{url}（{last}）", transient=not fatal)
+        raise DownloadError(f"download failed: {url} ({last})", transient=not fatal)
 
     def get_bytes_verified(self, url: str, sha1: str | None = None,
                            candidates: Iterable[str] | None = None) -> bytes:
-        """按候选顺序取，且校验内容哈希；校验不过就当这个源是坏的，换下一个。
+        """Fetch in candidate order, verifying the content hash; a bad hash marks that source bad and moves on.
 
-        用来防「镜像站缓存了过期副本」——BMCLAPI 曾经给过一份多带一个幽灵对象的
-        1.21.1 资源索引，装上就 404，而 URL 里的 /v1/packages/<sha1>/ 本来就能验。
+        Guards against mirrors caching a stale copy -- BMCLAPI once served a 1.21.1 asset
+        index with an extra ghost object, which 404s on install, while the URL's
+        /v1/packages/<sha1>/ can verify it anyway.
         """
         urls = list(candidates or [])
         if url not in urls:
@@ -259,7 +265,7 @@ class Downloader:
                 with self._open(cand) as resp:
                     data = resp.read()
                 if sha1 and hashlib.sha1(data).hexdigest() != sha1:
-                    last = DownloadError(f"内容校验不符：{cand}")
+                    last = DownloadError(f"content hash mismatch: {cand}")
                     continue
                 return data
             except urllib.error.HTTPError as exc:
@@ -268,13 +274,13 @@ class Downloader:
                     continue
             except Exception as exc:
                 last = exc
-        raise DownloadError(f"下载失败：{url}（{last}）")
+        raise DownloadError(f"download failed: {url} ({last})")
 
     def get_json(self, url: str):
         return json.loads(self.get_bytes(url).decode("utf-8"))
 
     def get_json_ep(self, url: str, candidates: Iterable[str] | None = None):
-        """元数据接口：按给定候选顺序试，不走前缀改写（可跟随重定向）。"""
+        """Metadata endpoint: try candidates in order, no prefix rewriting (redirects allowed)."""
         urls = list(candidates or [])
         if url not in urls:
             urls.append(url)
@@ -287,19 +293,20 @@ class Downloader:
                 except urllib.error.HTTPError as exc:
                     last = exc
                     if exc.code in FATAL_CODES:
-                        break
+                        break  # 这个源没有，立刻换下一个
                     time.sleep(0.3 * (attempt + 1))
                 except Exception as exc:
                     last = exc
                     time.sleep(0.3 * (attempt + 1))
-        raise DownloadError(f"元数据获取失败：{url}（{last}）")
+        raise DownloadError(f"metadata fetch failed: {url} ({last})")
 
     # ------------------------------------------------------------ 单文件
     def _current_ok(self, task: Task) -> int | None:
-        """已存在且可信就返回字节数，否则 None。
+        """Return the byte size when present and trustworthy, else None.
 
-        有精确 size 时只比大小（资源对象按内容寻址，1.21 的 5000 个对象里
-        逐个算 sha1 要读 500MB，装一次慢好几十秒，不值得）。
+        With an exact size, comparing size is enough (asset objects are content-addressed;
+        hashing all 5000 objects of 1.21 would read 500MB and add tens of seconds to an
+        install -- not worth it).
         """
         dest = task.dest
         if not dest.exists():
@@ -334,9 +341,9 @@ class Downloader:
                 try:
                     digest, size = self._stream(cand, part, progress)
                     if task.sha1 and digest != task.sha1:
-                        raise DownloadError(f"sha1 不匹配：{dest.name}")
+                        raise DownloadError(f"sha1 mismatch: {dest.name}")
                     if task.size and size != task.size:
-                        raise DownloadError(f"尺寸不符：{dest.name} {size}≠{task.size}")
+                        raise DownloadError(f"size mismatch: {dest.name} {size}!={task.size}")
                     os.replace(part, dest)
                     if task.executable:
                         dest.chmod(0o755)
@@ -353,14 +360,14 @@ class Downloader:
                     part.unlink(missing_ok=True)
                     transient = True
         label = task.name or task.dest.name
-        raise DownloadError(f"下载失败：{label}（{last}）", transient=transient)
+        raise DownloadError(f"download failed: {label} ({last})", transient=transient)
 
     def _stream(self, url: str, part: Path,
                 progress: Callable[[int], None] | None) -> tuple[str, int]:
-        """流式写入 part，边写边算 sha1。返回 (sha1hex, 总字节)。
+        """Stream into part while hashing. Returns (sha1hex, total bytes).
 
-        走 _KeepAlive：同一个 host 复用同一条已握手的连接，几千个小文件不用
-        每个都重做 TCP + TLS + 代理 CONNECT。
+        Goes through _KeepAlive: one handshaken connection per host is reused, so
+        thousands of small files do not redo TCP + TLS + proxy CONNECT each time.
         """
         resume_at = part.stat().st_size if part.exists() else 0
         h = hashlib.sha1()
@@ -412,7 +419,7 @@ class Downloader:
 
     def download_range(self, url: str, dest: Path,
                        progress: Callable[[int], None] | None = None) -> Path:
-        """下载任意直链（不做镜像改写、不校验 sha1），用于 JDK 这类安装包。"""
+        """Download an arbitrary direct URL (no mirror rewriting, no sha1 check), for installers like the JDK."""
         return self.download(Task(url=url, dest=dest), progress)
 
     # ------------------------------------------------------------ 批量
@@ -428,10 +435,11 @@ class Downloader:
     def _run_batch(self, tasks: list[Task], workers: int,
                    progress: Callable[[int, int, str], None] | None,
                    ) -> tuple[list[Path], list[Task], list[tuple[Task, Exception]]]:
-        """连续取活的工作线程：谁先空谁接下一个。
+        """Worker threads that keep taking work: whoever frees up takes the next task.
 
-        不用「一波一批 + 等所有线程」是因为一个超时连接就能把整批线程晾 30 秒；
-        共享队列里出问题的那个自己慢慢重试，别人照常往下跑。
+        Instead of "one wave + join all", because one timed-out connection would idle the
+        whole batch for 30s; with a shared queue the failing thread retries on its own and
+        the others keep going.
         """
         q: queue.Queue[Task] = queue.Queue()
         for t in tasks:
@@ -519,7 +527,7 @@ class Downloader:
 
     def download_many(self, tasks: Iterable[Task], label: str = "",
                       progress: Callable[[int, int, str], None] | None = None) -> list[Path]:
-        """并发下载一批任务；返回成功的路径，失败抛 DownloadError。"""
+        """Download a batch concurrently; return the paths that succeeded, raise DownloadError on failure."""
         uniq: list[Task] = []
         seen: set[str] = set()
         for t in tasks:
@@ -560,7 +568,7 @@ class Downloader:
             # 全是 4xx（源里就没有）就标成不可重试，别让上层再整套重来一遍
             soft = any(getattr(e, "transient", True) for _, e in dead)
             raise DownloadError(
-                f"{len(dead)} 个文件下载失败（共 {len(pending)} 个），首个：{dead[0][1]}",
+                f"{len(dead)} files failed to download (of {len(pending)}), first: {dead[0][1]}",
                 transient=soft)
         return results
 

@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""内置 client_id 的混淆载体（实验性）。
+"""Obfuscated carrier for the built-in client_id (experimental).
 
-**这不是加密，也不是秘密保管。** 任何随程序分发的东西都能被提取：这里做的
-只是让明文 id 不出现在源码和发布包里、不被人 grep 到，顺便让"换 id 得动代码
-而不是改一个字符串"。它挡不住愿意反编译的人。
+**This is not encryption and not secret keeping.** Anything shipped with the program
+can be extracted: the point is only that the plain id never appears in the source or
+the release zip and is not greppable -- switching ids means touching code, not a string.
+It does not stop anyone willing to disassemble.
 
-内置的必须是**你自己注册并通过 Minecraft AppID 审核的 Azure 应用**。
-借用别人的 application id 属于绕过应用身份，审核会直接判掉。
-运行期优先级仍然是：--client-id > WMCL_CLIENT_ID 环境变量 > 这里的内置值。
+The built-in value must be an Azure app **you registered and got approved for the
+Minecraft AppID whitelist**. Borrowing someone else application id is app-identity
+bypass and would be rejected in review.
+Runtime priority stays: --client-id > WMCL_CLIENT_ID env > this built-in value.
 
-生成方式：python3 contrib/embed_client_id.py <你的 client_id>
+Generate with: python3 contrib/embed_client_id.py <your client_id>
 """
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ def _decode(parts: tuple[str, ...], mask: bytes) -> str:
 
 
 def builtin() -> str:
-    """没有内置值、或分片被改坏时返回空串，让上层照常走 MissingClientId。"""
+    """Return an empty string when there is no built-in value or the shards are corrupt, so callers hit MissingClientId."""
     try:
         return _decode(_PARTS, _MASK).strip()
     except Exception:
