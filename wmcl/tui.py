@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -41,11 +42,12 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg, java as java_mod, logpipe, skin, text
+from . import (__version__, auth, config, crash as crash_mod, instance as instance_cfg,
+               java as java_mod, logpipe, skin, tailfile, text)
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
                    LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
-                   Screen, Term, char_width, clip, crop_around, dwidth, fit, rgb,
-                   tail_fit, wrap)
+                   Screen, Term, char_width, clip, crop_around, dwidth, fit,
+                   rgb, tail_fit, wrap)
 from . import ansi, theme
 from .config import Paths
 from .doctor import run as run_doctor
@@ -69,26 +71,52 @@ def _resync_styles() -> None:
 
 # 底栏快捷键：一段一个（键, 说明），键名用标题色高亮、说明灰字，跟 btop 一样。
 # 顺序就是优先级——装不下时从尾巴上砍，窄屏不会只剩半截读不懂的词。
+# btop 的底栏不是「键 说明」两列：它只写一个词，把真正的按键字母在词里挑出来高亮
+# （kill 的 k、terminate 的 t）。键能落在词里就给下标，落不进去的（⏎ ↑↓ PgUp 之类）
+# 就把键挂在词后面，像 btop 的 `select ↓`。三元组是 (文案 key, 键, 高亮下标或后缀符号)。
 HINTS_MAIN = (
-    ("↑↓", "act.select"), ("⏎", "act.launch_short"), ("q", "act.quit"), ("N", "act.new"),
-    ("l", "act.dir"), ("m", "act.mods"), ("g", "act.log"), ("r", "act.rename"), ("D", "act.delete"),
-    ("C", "act.copy"), ("e", "act.globals"), ("E", "act.config"),
-    ("a", "act.account"), ("L", "act.login_short"),
+    ("act.select", "↑↓", "↑↓"), ("act.launch_short", "⏎", "⏎"),
+    ("act.quit", "q", 0), ("act.new", "N", 0), ("act.dir", "l", "l"),
+    ("act.mods", "m", 0), ("act.log", "g", 2), ("act.rename", "r", 0),
+    ("act.delete", "D", 0), ("act.copy", "C", 0), ("act.globals", "e", "e"),
+    ("act.config", "E", "E"), ("act.account", "a", 0), ("act.login_short", "L", 0),
 )
-def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, str]]:
-    """Trim a (key, label) group to width columns: place from the left, stop when full.
+_SUPS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+
+
+def _sup(n: int) -> str:
+    """btop 给每个框挂的序号：¹ ² ³ …（标题前面那一位）。"""
+    return "".join(_SUPS[int(d)] for d in str(n))
+
+
+def _hint_seg(item) -> tuple[str, int | str]:
+    """(文案 key, 键, 高亮位置) -> (词, 高亮位置)。高亮位置是词内下标，或是挂到词后的键符号。
+    """
+    label, _key, mark = item
+    return text.t(label), mark
+
+
+def _hint_cols(word: str, mark) -> int:
+    """这一项占几列：词内的字母只是换了个样式，挂尾巴的符号要另算宽度。"""
+    if isinstance(mark, int):
+        return dwidth(word)
+    return dwidth(word) + 1 + dwidth(mark)
+
+
+def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, object]]:
+    """Trim a hint group to width columns: place from the left, stop when full.
 
     Pure data, no screen access -- the bottom bar, box borders and modal footers all
     share this one rule. All copy is English, so len() is the column width.
     """
-    runs: list[tuple[str, str]] = []
+    runs: list[tuple[str, object]] = []
     used = 0
-    for key, desc in items:
-        k, d = text.t(key), text.t(desc)
-        seg = len(k) + 1 + len(d)
+    for item in items:
+        word, mark = _hint_seg(item)
+        seg = _hint_cols(word, mark)
         if used + seg > width:
             break
-        runs.append((k, d))
+        runs.append((word, mark))
         used += seg + sep
     return runs
 
@@ -96,17 +124,18 @@ def hint_runs(items, width: int, sep: int = 2) -> list[tuple[str, str]]:
 def hint_width(runs, sep: int = 2) -> int:
     """How many columns this group takes (padding excluded; feed straight into _box).
     """
-    return sum(len(k) + 1 + len(d) for k, d in runs) + sep * max(0, len(runs) - 1)
+    return sum(_hint_cols(w, m) for w, m in runs) + sep * max(0, len(runs) - 1)
 
 
 HINTS_MODS = (
-    ("j/k", "act.select"), ("key.space", "act.toggle"),
-    ("l", "act.dir"), ("h", "act.back"), ("q", "act.quit"),
+    ("act.select", "j/k", "j/k"), ("act.toggle", "space", "space"),
+    ("act.dir", "l", "l"), ("act.back", "h", "h"), ("act.quit", "q", 0),
 )
 
 HINTS_LOG = (
-    ("↑↓", "act.scroll"), ("PgUp/PgDn", "act.page"), ("f", "act.follow"),
-    ("L", "act.login_short"), ("h", "act.back"), ("q", "act.quit"),
+    ("act.scroll", "↑↓", "↑↓"), ("act.page", "PgUp/PgDn", "PgUp/PgDn"),
+    ("act.follow", "f", 0), ("act.login_short", "L", 0),
+    ("act.back", "h", "h"), ("act.quit", "q", 0),
 )
 
 
@@ -128,31 +157,112 @@ def _log_style(line: str) -> int:
 
 
 _LOG_INDENT = "  "
+_TAB = 8                                   # 与终端默认 tabstop 对齐：日志里的 \t 要在这里先展开
+
+
+def _log_cell(ch: str, col: int) -> tuple[str, int]:
+    """One character of a log line turned into printable text plus its display width.
+
+    Tabs become spaces up to the next tab stop and other C0 bytes disappear: a raw \t or a
+    stray \x08 / \x1b] written into the frame moves the cursor and eats the rest of the row,
+    which is exactly how a "wrapped" line still ends up looking cut off.
+    """
+    if ch == "\t":
+        n = _TAB - (col % _TAB)
+        return " " * n, n
+    if ch < " " or ch == "\x7f":
+        return "", 0
+    return ch, (2 if char_width(ch) == 2 else 1)
+
+
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# 上游已经剥过 CSI，这里再兜一层：OSC（改标题、设颜色）没括号收尾，残留的正文会冒充日志文字
+_ESC_SEQ = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[@-_]")
 
 
 def _wrap_log(line: str, width: int) -> list[str]:
     """Split a log line into display rows no wider than `width` columns.
 
-    Wrapped continuation rows get a two-column indent so one log record still reads as
-    one record. The text is already ANSI-free (logpipe strips it), so this is plain
-    column arithmetic -- hard breaks at the edge, no word hunting: a stack trace reads
-    fine either way and hard breaks never chew up more width than they need.
+    Where a row breaks is decided in this order:
+    1. the edge -- a row never exceeds `width` columns;
+    2. the last space, when pulling back to it costs at most a quarter of the row (hard
+       cuts mid-word read like the text went missing);
+    3. never inside an unclosed `[logger]` -- half a logger name plus `age]: ...` on the
+       next row reads as two different records.
+    Tabs are expanded per row, so a tab lands on the next stop of the row it ends up in,
+    which is what the terminal would do; continuation rows keep a two-column indent.
     """
-    if width <= 2 or dwidth(line) <= width:
+    if width <= 0:
+        return [""]
+    if "\x1b" in line:
+        line = _ESC_SEQ.sub("", line)
+    if "\t" not in line and not _CTRL.search(line) and dwidth(line) <= width:
         return [line]
+    n = len(line)
+    indent_w = dwidth(_LOG_INDENT)
+    window = max(12, width // 4)               # 回退到空格的代价上限（列）
+    rows: list[str] = []
+    i, first = 0, True
+    while i < n:
+        budget = width if first else max(1, width - indent_w)
+        seg: list[str] = []
+        at: list[int] = []                     # 第 k 个片段之后，原文里的位置
+        spaces: list[tuple[int, int]] = []     # (片段数, 该处列宽)
+        w, j = 0, i
+        while j < n:
+            piece, cw = _log_cell(line[j], w)  # 段内列：tab 落到本行自己的 tab stop
+            j += 1
+            if not piece:
+                continue
+            if w + cw > budget:
+                j -= 1                         # 留给下一段，到那边重新展开
+                break
+            seg.append(piece)
+            at.append(j)
+            if piece == " ":
+                spaces.append((len(seg), w))
+            w += cw
+        if not seg and j < n:                  # 窗口窄到连一个字符都放不下
+            piece, _cw = _log_cell(line[j], 0)
+            if piece:
+                seg.append(piece)
+                at.append(j + 1)
+            j += 1
+        if j < n and seg:
+            text = "".join(seg)
+            cut = 0
+            nxt = _log_cell(line[j], w)[0]
+            if not text.endswith(" ") and nxt != " " and spaces \
+                    and spaces[-1][0] > 0 and w - spaces[-1][1] <= window:
+                cut = spaces[-1][0]            # 真的断在词中间，才回退到最近的空格
+            if not cut and text.count("[") > text.count("]"):
+                k = text.rfind("[")            # 别把 [logger] 劈成两半
+                if k > 0:
+                    cut = k
+            if cut:
+                seg = seg[:cut]
+                at = at[:cut]
+                j = at[-1] if at else i
+                while j < n and line[j] == " ":
+                    j += 1
+        if seg:
+            rows.append(("" if first else _LOG_INDENT) + "".join(seg))
+        i, first = j, False
+        while i < n and line[i] == " ":        # 续行别顶着一串空格起步
+            i += 1
+    return rows or [""]
+
+
+def _log_plain(line: str) -> str:
+    """Log text made safe to put into the frame: tabs expanded, control bytes dropped."""
     out: list[str] = []
-    cur = ""
-    w = 0
-    for ch in line:
-        cw = 2 if char_width(ch) == 2 else 1
-        if w + cw > width:
-            out.append(cur)
-            cur, w = _LOG_INDENT, len(_LOG_INDENT)
-        cur += ch
-        w += cw
-    if cur:
-        out.append(cur)
-    return out
+    col = 0
+    for ch in _ESC_SEQ.sub("", line) if "\x1b" in line else line:
+        piece, cw = _log_cell(ch, col)
+        if piece:
+            out.append(piece)
+            col += cw
+    return "".join(out).rstrip()
 
 
 def _pack(args: list[str], width: int) -> list[str]:
@@ -386,13 +496,14 @@ class TUI:
         self.mods_dir: Path = Paths.instances
         # 后台跑着的游戏：日志收进 logpipe.GameLog，界面按 g 翻
         self.game: logpipe.GameLog | None = None
+        self._logsrc = None                  # 日志页当前画谁：正在跑的 GameLog，或实例的 latest.log
         self.log_follow = True
         self.log_line = 0                    # 窗口顶部：缓冲内相对行号
         self.log_seg = 0                     # 该行内的首个显示段（换行后的第几段）
         self._log_h = 10
         self._log_w = 0                       # 折行缓存对应的宽度
         self._log_segs: dict[int, list[str]] = {}   # 绝对行号 → 折行结果
-        self._log_sty: dict[int, int] = {}          # 绝对行号 → 颜色
+        self._log_sty: dict[int, list[int]] = {}    # 绝对行号 → 每一段的颜色
         self._log_base = 0
         self._game_rev = 0
         self._game_done = False
@@ -662,7 +773,7 @@ class TUI:
         row = self.current() or {}
         self._box(0, pos["y"], w, pos["hb"],
                   text.tf("msg.mods", name=str(row.get("dir", ""))),
-                  str(len(self.mods)))
+                  str(len(self.mods)), num=1)
         x, iw = 2, w - 4
         body_y, body_h = pos["body_y"], pos["body_h"]
         if iw <= 0 or body_h <= 0:
@@ -702,19 +813,29 @@ class TUI:
         scr = self.scr
         scr.clear()
         pos = self.layout()
-        g = self.game
+        g = self._logsrc or self.game
+        if g is not None and hasattr(g, "load"):
+            g.load()                         # latest.log 被游戏追加过就重读尾巴
         title = text.t("log.title")
         if g and g.label:
             title = f"{title} · {g.label}"
-        extra = self._game_state({"dir": g.label}) if g else ""
-        if g and g.count():
+        extra = ""
+        if g is not None and g.count():
+            if g is self.game:
+                extra = self._game_state({"dir": g.label})
+            else:
+                try:
+                    extra = text.tf("right.log_when",
+                                    when=_rel_short(time.time() - g.path.stat().st_mtime))
+                except OSError:
+                    extra = ""
             extra = f"{extra} {self.log_line + 1}/{g.count()}".strip()
-        self._box(0, pos["y"], w, pos["hb"], title, extra)
+        self._box(0, pos["y"], w, pos["hb"], title, extra, num=1)
         body_y, body_h = pos["body_y"], pos["body_h"]
         self._log_h = max(1, body_h)
         if body_y <= 0 or body_h <= 0:
             return
-        x, iw = 2, max(1, w - 4)
+        x, iw = 2, max(1, w - 3)
         total = g.count() if g else 0
         if not total:
             scr.put(x, body_y, clip(text.t("log.empty"), iw), MUTED)
@@ -727,7 +848,7 @@ class TUI:
                 self.log_line, self.log_seg = self._log_clamp(g, iw)
             for i, (s, st) in enumerate(self._log_fill(g, iw, self.log_line,
                                                        self.log_seg, body_h)):
-                scr.put_line(x, body_y + i, s, st, iw)
+                scr.put_line(x, body_y + i, clip(s, iw), st, iw)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
@@ -765,7 +886,7 @@ class TUI:
             raw = g.line(idx)
             segs = _wrap_log(raw, width)
             self._log_segs[a] = segs
-            self._log_sty[a] = _log_style(raw)
+            self._log_sty[a] = [_log_style(s) for s in segs]
         return segs
 
     def _log_back_position(self, g, width: int, budget: int) -> tuple[int, int]:
@@ -804,9 +925,9 @@ class TUI:
         idx, pos = line, seg
         while len(out) < budget and idx < total:
             segs = self._log_segments(g, idx, width)
-            style = self._log_sty[g.base + idx]
+            styles = self._log_sty[g.base + idx]
             while pos < len(segs) and len(out) < budget:
-                out.append((segs[pos], style))
+                out.append((segs[pos], styles[pos] if pos < len(styles) else 0))
                 pos += 1
             idx += 1
             pos = 0
@@ -958,9 +1079,18 @@ class TUI:
 
     # ------------------------------------------------------------ 绘制原语
     def hints(self, y: int, w: int, items) -> None:
-        """Bottom-bar hints. Trimming lives in the module-level hint_runs(); this only places them on row y.
+        """Bottom bar as btop draws it: a ╰ … ╯ strip with the key hints sitting inside it.
+
+        Trimming lives in hint_runs(); this draws the strip and places the runs.
         """
-        self.draw_hint_runs(1, y, hint_runs(items, w))
+        scr = self.scr
+        if w < 6:
+            return
+        scr.put(0, y, "╰", MUTED)
+        x = self.draw_hint_runs(2, y, hint_runs(items, max(1, w - 6)))
+        if x < w - 1:
+            scr.put(x, y, "─" * (w - 1 - x), MUTED)
+        scr.put(w - 1, y, "╯", MUTED)
 
     def draw_hint_runs(self, x: int, y: int, runs, sep: int = 2) -> int:
         """Draw a trimmed hint group at (x, y) and return the next free column.
@@ -969,13 +1099,26 @@ class TUI:
         this directly. Compute the width with hint_width() first, no positioning math repeated.
         """
         scr = self.scr
-        for k, d in runs:
-            scr.put(x, y, k, TITLE)
-            scr.put(x + len(k) + 1, y, d, MUTED)
-            x += len(k) + 1 + len(d) + sep
+        hl = ansi.add_attr(TITLE, ansi.UNDERLINE)   # btop 只把那个字母挑出来
+        for word, mark in runs:
+            if isinstance(mark, int) and 0 <= mark < len(word):
+                a, ch, b = word[:mark], word[mark], word[mark + 1:]
+                if a:
+                    scr.put(x, y, a, LABEL)
+                kx = x + dwidth(a)
+                scr.put(kx, y, ch, hl)
+                if b:
+                    scr.put(kx + dwidth(ch), y, b, LABEL)
+                x += dwidth(word) + sep
+                continue
+            sym = str(mark)
+            scr.put(x, y, word, LABEL)
+            scr.put(x + dwidth(word) + 1, y, sym, hl)
+            x += dwidth(word) + 1 + dwidth(sym) + sep
         return x
 
-    def _box(self, x: int, y: int, w: int, h: int, title: str, extra: str = "") -> None:
+    def _box(self, x: int, y: int, w: int, h: int, title: str, extra: str = "",
+             num: int = 0, accent: int | None = None) -> None:
         scr = self.scr
         if w < 4 or h < 3:
             return
@@ -985,7 +1128,9 @@ class TUI:
             scr.put(x + w - 1, y + i, "│", MUTED)
         scr.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", MUTED)
         if title:
-            scr.put(x + 2, y, f" {title} ", TITLE)
+            # btop 的写法：序号和标题紧贴左上角，后面空一格接顶边线（┌¹cpu ────┐）
+            head = f"{_sup(num) if num else ''}{title} "
+            scr.put(x + 1, y, head, TITLE if accent is None else accent)
         if extra:
             tail = f" {extra} "
             scr.put(x + max(1, w - 3 - dwidth(tail)), y, tail, MUTED)
@@ -1077,19 +1222,23 @@ class TUI:
         # 右栏切两段：实例信息按内容给够，剩下的留给模组清单（至少 6 行才值得开）
         ri = min(21, hb - 7) if hb - 7 >= 7 else hb
 
+        ac = (TITLE, OK, WARN, LABEL)      # btop：每个框一个主题色，主题热重载后跟着变
         if pos["left"]:
-            self._box(pos["x_l"], pos["y"], pos["w_l"], lu, text.t("left.user"))
+            self._box(pos["x_l"], pos["y"], pos["w_l"], lu, text.t("left.user"),
+                      num=1, accent=ac[0])
             if hb - lu >= 5:
                 self._box(pos["x_l"], pos["y"] + lu, pos["w_l"], hb - lu,
-                          text.t("left.settings"))
+                          text.t("left.settings"), num=2, accent=ac[1])
         count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
-        self._box(pos["x_m"], pos["y"], pos["w_m"], hb, text.t("mid.title"), count)
+        self._box(pos["x_m"], pos["y"], pos["w_m"], hb, text.t("mid.title"), count,
+                  num=3, accent=ac[2])
         if pos["right"]:
             self._box(pos["x_r"], pos["y"], pos["w_r"], ri, text.t("right.instance"),
-                      self._game_state(self.current() or {}))
+                      self._game_state(self.current() or {}), num=4, accent=ac[3])
             if hb - ri >= 5:
                 self._box(pos["x_r"], pos["y"] + ri, pos["w_r"], hb - ri,
-                          text.t("right.mods"), self._mods_count(self.current()))
+                          text.t("right.mods"), self._mods_count(self.current()),
+                          num=5, accent=ac[0])
 
         if pos["left"]:
             self._draw_left(pos, lu, hb - lu)
@@ -1111,11 +1260,9 @@ class TUI:
         self._left_account(rows)
         if gh < 5:                       # 没拆开时，全局配置接着往下写
             self._left_settings(rows)
-            self._left_last_run(rows)
             return
         down = _Rows(self, x, pos["y"] + lu + 1, w, pos["y"] + lu + gh - 2)
         self._left_settings(down)
-        self._left_last_run(down)
 
     def _left_account(self, rows: _Rows) -> None:
         """Avatar is 8 columns x 4 rows filling the top four rows; account info always goes below it.
@@ -1189,15 +1336,16 @@ class TUI:
                 f"{self.settings.get('width') or 848}×{self.settings.get('height') or 480}",
                 MUTED, key_w=kw)
 
-    def _left_last_run(self, rows: _Rows) -> None:
-        """Fold the last launch into one line: `last survival . 3 minutes ago`.
+    def _right_last(self, rows: _Rows) -> None:
+        """Last launch across all instances: one muted line right above the log tail.
         """
+        if rows.max_y - rows.y < 2:
+            return
         hit = self._last_log()
         if not hit:
-            rows.kv(text.t("left.last"), text.t("left.no_record"), MUTED, key_w=5)
+            rows.line(f"{text.t('right.last')}  {text.t('right.no_record')}", MUTED)
             return
-        rows.kv(text.t("left.last"), f"{clip(hit[0], 9)} {_rel_short(hit[1])}",
-                MUTED, key_w=5)
+        rows.line(f"{text.t('right.last')}  {clip(hit[0], 12)} {_rel_short(hit[1])}", MUTED)
 
     def _last_log(self) -> tuple[str, float] | None:
         best: tuple[str, float] | None = None
@@ -1319,6 +1467,7 @@ class TUI:
         self._right_jvm(rows, info)
         self._right_env(rows, info)
         self._right_content(rows, info)
+        self._right_last(rows)
         self._right_dir(rows, info)
         self._right_log(rows, info)
 
@@ -1480,7 +1629,7 @@ class TUI:
                 start = max(0, st.st_size - 8192)
                 fh.seek(start)
                 raw = fh.read().decode("utf-8", "replace")
-            parts = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+            parts = [_log_plain(ln) for ln in raw.splitlines() if ln.strip()]
             if start:
                 parts = parts[1:]                 # 从中间切的，第一行可能是半截
             lines = parts[-n:]
@@ -1571,13 +1720,49 @@ class TUI:
 
 
     def confirm(self, label: str) -> bool:
-        """Inverse-video single-key confirm in the bottom bar; y/Y mean yes, anything else (ESC included) means no.
+        """Modal yes/no dialog: y/Y or Enter confirms, n/N or ESC cancels.
+
+        No timeout: a question that erases itself after three seconds silently answers "no",
+        and the one caller that needs an answer (expired token) is the one where guessing hurts.
         """
-        scr = self.scr
-        uw = max(1, scr.w - 1)
-        scr.put(1, scr.h - 1, fit(" " + label + "  [y/N]", uw - 1), REVERSE)
-        scr.flush()
-        return self.term.key(3.0) in ("y", "Y")
+        scr, term = self.scr, self.term
+        size = (0, 0)
+        try:
+            while True:
+                scr.resize()
+                h, w = scr.h, max(1, scr.w - 1)
+                win_w = max(8, min(max(48, dwidth(label) + 8), w - 2))   # 窄终端也别画到框外
+                body = wrap(label, max(4, win_w - 4)) or [""]
+                win_h = len(body) + 2            # 顶边 + 正文若干行 + 底边（提示嵌在底边里）
+                x0 = max(0, (w - win_w) // 2)
+                y0 = max(1, (h - win_h) // 2)
+                if (scr.w, scr.h) != size:       # 背后铺主界面，之后每帧只重画浮窗
+                    self.draw()
+                    size = (scr.w, scr.h)
+                for yy in range(win_h):          # 抹掉上一帧浮窗
+                    scr.fill(x0, y0 + yy, win_w)
+                self._modal_frame(x0, y0, win_w, win_h,
+                                  clip(text.t("dialog.confirm"), max(4, win_w - 6)),
+                                  "", TITLE, sep=False)
+                for i, line in enumerate(body):
+                    scr.put(x0 + 2, y0 + 1 + i, clip(line, win_w - 4), 0)
+                foot = " " + text.t("hint.confirm") + " "
+                if dwidth(foot) <= win_w - 4:
+                    scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1,
+                            foot, MUTED)
+                scr.flush()
+                term.cursor(False)               # 不需要插入点，光标留着只会闪
+                key = term.key(0.5)
+                if key is None:                  # 没按键：顶栏时钟照走，问题继续挂着
+                    self._draw_clock()
+                    continue
+                if key in ("y", "Y", ENTER):
+                    return True
+                if key in ("n", "N", ESC, CTRL_C):
+                    return False
+        finally:
+            self.draw()                          # 关掉浮窗，主界面刷回去
+            scr.flush()
 
     def show_text(self, title: str, text: str) -> None:
         """Full-screen scrolling text; q / ESC returns.
@@ -1589,11 +1774,11 @@ class TUI:
             scr.resize()
             scr.clear()
             h, w = scr.h, max(1, scr.w - 1)
-            self._box(0, 1, w, max(3, h - 2), title)
+            self._box(0, 1, w, max(3, h - 2), title, num=1)
             rows = max(1, h - 4)
             for i in range(rows):
                 if top + i < len(lines):
-                    scr.put(2, 2 + i, fit(lines[top + i], max(0, w - 4)), 0)
+                    scr.put(2, 2 + i, fit(_log_plain(lines[top + i]), max(0, w - 4)), 0)
             scr.put(1, h - 1, fit(text.t("hint.log_scroll"), w - 1), MUTED)
             scr.flush()
             key = term.key()
@@ -1718,10 +1903,7 @@ class TUI:
         except OSError as exc:
             return self.toast(text.tf("err.open", err=exc))
         self._game_rev, self._game_done = 0, False
-        self.log_line, self.log_seg = 0, 0
-        self.log_follow = True
-        self._log_segs.clear()
-        self._log_sty.clear()
+        self._set_log_source(self.game)
         self.push("log")
 
     def pick(self, title: str, items: list, note: str = "", start: int = 0) -> str | None:
@@ -2108,7 +2290,7 @@ class TUI:
             scr.resize()
             scr.clear()
             h, w = scr.h, max(1, scr.w - 1)
-            self._box(0, 1, w, max(3, h - 2), text.t("word.account"))
+            self._box(0, 1, w, max(3, h - 2), text.t("word.account"), num=1)
             store = auth.load_store()
             rows = store["accounts"]
             for i, a in enumerate(rows[: max(0, h - 5)]):
@@ -2192,7 +2374,7 @@ class TUI:
 
     def _on_key_log(self, key: str) -> bool:
         """Log view: scroll by display row, page, f to follow, h back."""
-        g = self.game
+        g = self._logsrc or self.game
         if key in ("h", ESC):
             return self.back()
         if key == "q":
@@ -2284,12 +2466,38 @@ class TUI:
 
     # 键位表里这几项不直接对应 act_*，包一层让表保持纯数据
     def _open_log(self) -> None:
-        """g: open the game log view; say so when nothing has been launched yet.
+        """g: open the log of the selected instance -- live when it is running, else latest.log.
+
+        Reading the file when nothing runs means a crashed or finished session can still be
+        read from the UI without going to the editor or `tail`.
         """
-        if self.game is None:
-            self.toast(text.t("msg.no_log"))
-            return
+        row = self.current()
+        if not row:
+            return self.toast(text.t("err.no_instance"))
+        name = str(row["dir"])
+        if self.game is not None and self.game.label == name:
+            src = self.game
+        else:
+            path = Paths.instances / name / "logs" / "latest.log"
+            if not path.exists():
+                return self.toast(text.tf("msg.no_instance_log", name=name))
+            try:
+                src = tailfile.TailLog(path, name)
+            except OSError:
+                return self.toast(text.tf("msg.no_instance_log", name=name))
+        if src.count() == 0:
+            return self.toast(text.tf("msg.log_empty", name=name))
+        self._set_log_source(src)
         self.push("log")
+
+    def _set_log_source(self, src) -> None:
+        """Point the log view at another source and reset its scroll position."""
+        self._logsrc = src
+        self.log_line, self.log_seg = 0, 0
+        self.log_follow = True
+        self._log_segs.clear()
+        self._log_sty.clear()
+        self._log_base = getattr(src, "base", 0)
 
     def _login(self) -> None:
         """L: suspend the UI, run login, then refresh account info.

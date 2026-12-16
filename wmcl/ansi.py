@@ -93,6 +93,23 @@ def rgb(fg_rgb: tuple[int, int, int] | None = None,
     return (idx << 24) | attr
 
 
+def add_attr(style: int, bits: int) -> int:
+    """Same color with extra attribute bits.
+
+    A true-color style IS its escape string, looked up by (fg, bg, attr): flipping the
+    underline bit on a themed color has to go back through the table, or the returned
+    style still points at the entry built without it.
+    """
+    idx = style >> 24
+    if not idx:
+        return style | bits
+    for key, i in _RGB_INDEX.items():
+        if i == idx:
+            f, b, attr = key
+            return rgb(f, b, extra=attr | bits)
+    return style | bits
+
+
 def sgr(style: int) -> str:
     if not style:
         return "\x1b[0m"
