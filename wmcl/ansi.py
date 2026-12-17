@@ -20,6 +20,7 @@ import sys
 import termios
 import tty
 import unicodedata
+from functools import lru_cache
 
 # ---------------------------------------------------------------- 样式位
 # 低 4 位是属性，8-15 位前景色索引，16-23 位背景色索引
@@ -209,6 +210,7 @@ set_palette()
 
 
 # ---------------------------------------------------------------- 宽度
+@lru_cache(maxsize=4096)                     # 整屏重绘每字符都要问一次，表也不大，缓存了就省下来
 def char_width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -587,6 +589,11 @@ class Screen:
             elif char_width(cell[0]) == 2:
                 if x + 1 >= self.w or row[x + 1] is not None:
                     row[x] = (" ", 0)
+
+    @property
+    def dirty(self) -> bool:
+        """True when something asked for a full repaint since the last flush."""
+        return self._prev is None
 
     def invalidate(self) -> None:
         """Drop the previous frame; the next flush redraws everything (after a child returns or a resize)."""

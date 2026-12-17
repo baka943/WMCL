@@ -81,14 +81,6 @@ HINTS_MAIN = (
     ("act.delete", "D", 0), ("act.copy", "C", 0), ("act.globals", "e", "e"),
     ("act.config", "E", "E"), ("act.account", "a", 0), ("act.login_short", "L", 0),
 )
-_SUPS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
-
-
-def _sup(n: int) -> str:
-    """btop 给每个框挂的序号：¹ ² ³ …（标题前面那一位）。"""
-    return "".join(_SUPS[int(d)] for d in str(n))
-
-
 def _hint_seg(item) -> tuple[str, int | str]:
     """(文案 key, 键, 高亮位置) -> (词, 高亮位置)。高亮位置是词内下标，或是挂到词后的键符号。
     """
@@ -130,6 +122,12 @@ def hint_width(runs, sep: int = 2) -> int:
 HINTS_MODS = (
     ("act.select", "j/k", "j/k"), ("act.toggle", "space", "space"),
     ("act.dir", "l", "l"), ("act.back", "h", "h"), ("act.quit", "q", 0),
+)
+
+# 全屏纯文本页（doctor / crash）：只认滚动、翻页、退出
+HINTS_TEXT = (
+    ("act.scroll", "↑↓", "↑↓"), ("act.page", "PgUp/PgDn", "PgUp/PgDn"),
+    ("act.quit", "q", 0),
 )
 
 HINTS_LOG = (
@@ -229,14 +227,14 @@ def _wrap_log(line: str, width: int) -> list[str]:
                 at.append(j + 1)
             j += 1
         if j < n and seg:
-            text = "".join(seg)
+            take = "".join(seg)
             cut = 0
             nxt = _log_cell(line[j], w)[0]
-            if not text.endswith(" ") and nxt != " " and spaces \
+            if not take.endswith(" ") and nxt != " " and spaces \
                     and spaces[-1][0] > 0 and w - spaces[-1][1] <= window:
                 cut = spaces[-1][0]            # 真的断在词中间，才回退到最近的空格
-            if not cut and text.count("[") > text.count("]"):
-                k = text.rfind("[")            # 别把 [logger] 劈成两半
+            if not cut and take.count("[") > take.count("]"):
+                k = take.rfind("[")            # 别把 [logger] 劈成两半
                 if k > 0:
                     cut = k
             if cut:
@@ -488,6 +486,9 @@ class TUI:
         self._avatar_px: list | None = None
         self._log_cache: dict[str, tuple[float, int, list[str]]] = {}
         self._jmaj: dict[str, int] = {}      # java 路径 → major，省得每帧跑 -version
+        self._jneed: dict[str, int] = {}     # 版本 id → 需要的 java major，别每帧走 json
+        self._desc: dict[tuple, _InstanceView] = {}   # 右栏信息缓存，跟着文件 mtime 失效
+        self._settings_stamp = 0             # settings 改一次 +1，缓存 key 跟着变
         self.stack: list[str] = ["main"]      # 视图栈，h 逐级回退
         self.mods: list[dict] = []
         # 右栏模组框用的缓存（与模组视图的 self.mods 分开，别互相踩）
@@ -507,6 +508,7 @@ class TUI:
         self._log_base = 0
         self._game_rev = 0
         self._game_done = False
+        self._need_frame = True              # 主循环的节流标志：有事就立刻重画
         self.mod_sel = 0
         self.mod_offset = 0
         self.refresh()
@@ -525,6 +527,8 @@ class TUI:
         self._apply_theme()                        # 换了 theme / noctalia 重新渲染过，跟着变
         self.sel = max(0, min(self.sel, len(self.instances) - 1))
         self._jmaj.clear()                        # PATH/JAVA_HOME 可能换了，重探
+        self._jneed.clear()
+        self._settings_stamp += 1                  # settings 变了，右栏缓存全部作废
         self.scr.invalidate()                     # 数据变了就整屏重画，别留上一次的碎字
 
     def _apply_theme(self) -> None:
@@ -588,19 +592,27 @@ class TUI:
 
     def _need_java(self, ver: str) -> int:
         """Walk the inheritsFrom chain for javaVersion.majorVersion; 0 when unknown.
+
+        Cached per version id -- the chain re-reads and re-parses each json, and the right
+        column asks for it on every frame.
         """
-        seen: set[str] = set()
+        if ver in self._jneed:
+            return self._jneed[ver]
+        want, seen = ver, set()
         while ver and ver not in seen:
             seen.add(ver)
             vp = Paths.versions / ver / f"{ver}.json"
             try:
                 data = json.loads(vp.read_text("utf-8"))
             except Exception:
+                self._jneed[want] = 0
                 return 0
             jv = (data.get("javaVersion") or {}).get("majorVersion")
             if jv:
+                self._jneed[want] = int(jv)
                 return int(jv)
             ver = data.get("inheritsFrom") or ""
+        self._jneed[want] = 0
         return 0
 
     def _jar_exists(self, ver: str) -> bool:
@@ -619,6 +631,7 @@ class TUI:
         return False
 
     def _major_of(self, p: Path) -> int:
+        """Java major for a given binary, cached: every frame asks, running -version is 200ms."""
         key = str(p)
         if key not in self._jmaj:
             self._jmaj[key] = java_mod.java_major(p)
@@ -773,7 +786,7 @@ class TUI:
         row = self.current() or {}
         self._box(0, pos["y"], w, pos["hb"],
                   text.tf("msg.mods", name=str(row.get("dir", ""))),
-                  str(len(self.mods)), num=1)
+                  str(len(self.mods)))
         x, iw = 2, w - 4
         body_y, body_h = pos["body_y"], pos["body_h"]
         if iw <= 0 or body_h <= 0:
@@ -830,7 +843,7 @@ class TUI:
                 except OSError:
                     extra = ""
             extra = f"{extra} {self.log_line + 1}/{g.count()}".strip()
-        self._box(0, pos["y"], w, pos["hb"], title, extra, num=1)
+        self._box(0, pos["y"], w, pos["hb"], title, extra)
         body_y, body_h = pos["body_y"], pos["body_h"]
         self._log_h = max(1, body_h)
         if body_y <= 0 or body_h <= 0:
@@ -1099,7 +1112,7 @@ class TUI:
         this directly. Compute the width with hint_width() first, no positioning math repeated.
         """
         scr = self.scr
-        hl = ansi.add_attr(TITLE, ansi.UNDERLINE)   # btop 只把那个字母挑出来
+        hl = TITLE                                   # 只把那个字母染色，不加下划线
         for word, mark in runs:
             if isinstance(mark, int) and 0 <= mark < len(word):
                 a, ch, b = word[:mark], word[mark], word[mark + 1:]
@@ -1118,7 +1131,7 @@ class TUI:
         return x
 
     def _box(self, x: int, y: int, w: int, h: int, title: str, extra: str = "",
-             num: int = 0, accent: int | None = None) -> None:
+             accent: int | None = None) -> None:
         scr = self.scr
         if w < 4 or h < 3:
             return
@@ -1128,8 +1141,8 @@ class TUI:
             scr.put(x + w - 1, y + i, "│", MUTED)
         scr.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", MUTED)
         if title:
-            # btop 的写法：序号和标题紧贴左上角，后面空一格接顶边线（┌¹cpu ────┐）
-            head = f"{_sup(num) if num else ''}{title} "
+            # 标题紧贴左上角，后面空一格接顶边线（┌Users ────┐）
+            head = f"{title} "
             scr.put(x + 1, y, head, TITLE if accent is None else accent)
         if extra:
             tail = f" {extra} "
@@ -1225,20 +1238,20 @@ class TUI:
         ac = (TITLE, OK, WARN, LABEL)      # btop：每个框一个主题色，主题热重载后跟着变
         if pos["left"]:
             self._box(pos["x_l"], pos["y"], pos["w_l"], lu, text.t("left.user"),
-                      num=1, accent=ac[0])
+                      accent=ac[0])
             if hb - lu >= 5:
                 self._box(pos["x_l"], pos["y"] + lu, pos["w_l"], hb - lu,
-                          text.t("left.settings"), num=2, accent=ac[1])
+                          text.t("left.settings"), accent=ac[1])
         count = f"{self.sel + 1 if self.instances else 0}/{len(self.instances)}"
         self._box(pos["x_m"], pos["y"], pos["w_m"], hb, text.t("mid.title"), count,
-                  num=3, accent=ac[2])
+                  accent=ac[2])
         if pos["right"]:
             self._box(pos["x_r"], pos["y"], pos["w_r"], ri, text.t("right.instance"),
-                      self._game_state(self.current() or {}), num=4, accent=ac[3])
+                      self._game_state(self.current() or {}), accent=ac[3])
             if hb - ri >= 5:
                 self._box(pos["x_r"], pos["y"] + ri, pos["w_r"], hb - ri,
                           text.t("right.mods"), self._mods_count(self.current()),
-                          num=5, accent=ac[0])
+                          accent=ac[0])
 
         if pos["left"]:
             self._draw_left(pos, lu, hb - lu)
@@ -1387,10 +1400,10 @@ class TUI:
             selected = i == self.sel
             label = ("▸ " if selected else "  ") + row["dir"]
             extra = f" → {row['version']}" if row["version"] != row["dir"] else ""
-            text = label + extra
-            if dwidth(text) > w:
-                text = label
-            scr.put(x, y, fit(text, w), REVERSE if selected else 0)
+            shown = label + extra
+            if dwidth(shown) > w:
+                shown = label
+            scr.put(x, y, fit(shown, w), REVERSE if selected else 0)
 
     # ---- 右栏：上框「实例信息」，下框「模组信息」
     def _draw_right(self, pos: dict, ri: int, mh: int) -> None:
@@ -1473,9 +1486,27 @@ class TUI:
 
     def _describe(self, row: dict) -> _InstanceView:
         """Compute the fields the right column needs in one pass: instance config, version files, java and memory.
+
+        Cached by (instance, version json mtime/size, instance.json mtime/size, settings stamp):
+        a NeoForge version json is a few hundred KB of libraries, and re-parsing it on every
+        frame is what made the first screen feel slow.
         """
         inst_dir, ver = row["dir"], row["version"]
         vpath = Paths.versions / ver / f"{ver}.json"
+        try:
+            st = vpath.stat()
+            vkey = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            vkey = None
+        try:
+            ist = (Paths.instances / inst_dir / "instance.json").stat()
+            ikey = (ist.st_mtime_ns, ist.st_size)
+        except OSError:
+            ikey = None
+        key = (inst_dir, ver, vkey, ikey, self._settings_stamp)
+        hit = self._desc.get(key)
+        if hit is not None:
+            return hit
         game = Paths.instances / inst_dir
         inst = instance_cfg.load(inst_dir)
         cfg = instance_cfg.merged(self.settings, inst_dir)
@@ -1494,7 +1525,7 @@ class TUI:
         java, java_style = self._java_hint(
             cfg, self._need_java(ver) if has_version else 0)
 
-        return _InstanceView(
+        view = _InstanceView(
             name=str(inst.get("name") or inst_dir),
             ver=ver,
             vpath=vpath,
@@ -1510,6 +1541,8 @@ class TUI:
             java=java,
             java_style=java_style,
         )
+        self._desc = {key: view}             # 只留最近一条，切换实例时旧的自然丢掉
+        return view
 
     def _right_head(self, rows: _Rows, info: _InstanceView) -> None:
         """Version / name / type / memory / window / java, plus a repair hint when the version is missing.
@@ -1764,22 +1797,22 @@ class TUI:
             self.draw()                          # 关掉浮窗，主界面刷回去
             scr.flush()
 
-    def show_text(self, title: str, text: str) -> None:
+    def show_text(self, title: str, body: str) -> None:
         """Full-screen scrolling text; q / ESC returns.
         """
         scr, term = self.scr, self.term
-        lines = text.splitlines() or [""]
+        lines = body.splitlines() or [""]
         top = 0
         while True:
             scr.resize()
             scr.clear()
             h, w = scr.h, max(1, scr.w - 1)
-            self._box(0, 1, w, max(3, h - 2), title, num=1)
+            self._box(0, 1, w, max(3, h - 2), title)
             rows = max(1, h - 4)
             for i in range(rows):
                 if top + i < len(lines):
                     scr.put(2, 2 + i, fit(_log_plain(lines[top + i]), max(0, w - 4)), 0)
-            scr.put(1, h - 1, fit(text.t("hint.log_scroll"), w - 1), MUTED)
+            self.hints(h - 1, w - 1, HINTS_TEXT)
             scr.flush()
             key = term.key()
             max_top = max(0, len(lines) - rows)
@@ -2290,7 +2323,7 @@ class TUI:
             scr.resize()
             scr.clear()
             h, w = scr.h, max(1, scr.w - 1)
-            self._box(0, 1, w, max(3, h - 2), text.t("word.account"), num=1)
+            self._box(0, 1, w, max(3, h - 2), text.t("word.account"))
             store = auth.load_store()
             rows = store["accounts"]
             for i, a in enumerate(rows[: max(0, h - 5)]):
@@ -2316,9 +2349,9 @@ class TUI:
     def act_doctor(self) -> None:
         row = self.current()
         vid = row["dir"] if row else None
-        text = self.capture(lambda: run_doctor(vid, self.meta, self.settings))
+        out = self.capture(lambda: run_doctor(vid, self.meta, self.settings))
         title = text.tf("msg.doctor", name=vid) if vid else text.t("act.doctor")
-        self.show_text(title, text)
+        self.show_text(title, out)
 
     def act_crash(self) -> None:
         row = self.current()
@@ -2336,17 +2369,28 @@ class TUI:
         self.term.enter()
         clean = False
         try:
+            last, sec = 0.0, -1
+            self._need_frame = True
             while True:
                 self.scr.resize()
                 self._watch_theme()
                 self._pump_game()
-                self.draw()
-                self.scr.flush()
-                # 有子进程在吐日志就勤快点刷；没有就 0.5s 一次，别空转
-                key = self.term.key(0.15 if (self.game and self.game.alive) else 0.5)
-                if key is not None and not self._on_key(key):
-                    clean = True
-                    return 0
+                alive = bool(self.game and self.game.alive)
+                now = time.time()
+                # 空闲时一秒一帧就够了（顶栏只显示到秒）：原来 0.5s 无脑重画，老机器上一直在烧 CPU
+                if (self._need_frame or self.scr.dirty or int(now) != sec
+                        or now - last >= (0.15 if alive else 1.0)):
+                    self.draw()
+                    self.scr.flush()
+                    last, sec = now, int(now)
+                    self._need_frame = False
+                # 有子进程在吐日志就勤快点收；没有就 0.5s 醒一次，别空转
+                key = self.term.key(0.15 if alive else 0.5)
+                if key is not None:
+                    self._need_frame = True
+                    if not self._on_key(key):
+                        clean = True
+                        return 0
         finally:
             # 游戏进程独立于启动器：q 退出界面不等于关游戏，这里不 terminate，
             # 只把管道读端关掉（Java 对 EPIPE 是静默的，游戏照常跑）。
