@@ -8,6 +8,7 @@ Offline, read-only: prints findings and advice only.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -19,6 +20,46 @@ OK, WARN, BAD = "✅", "⚠️ ", "✖ "
 
 # 给系统自身 + 显存映射留的余量（MB）
 SYSTEM_RESERVE = 1500
+
+
+def _niri_sdl(root: Path | None = None) -> bool:
+    """niri 的 environment{} 只在 niri 启动时导出给子进程，改了不重启 niri 就看不到。
+
+    这里顺手读一下用户的 niri 配置，好把「设了但没生效」和「压根没设」区分开。
+    """
+    p = (root or Path.home()) / ".config" / "niri" / "config.kdl"
+    try:
+        for line in p.read_text(errors="replace").splitlines():
+            t = line.lstrip()
+            if t.startswith("//"):
+                continue
+            if "SDL_VIDEO_DRIVER" in t:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _mc_num(ver: str) -> tuple[int, int]:
+    """粗比版本号：'26.2' -> (26, 2)，'1.21.1' -> (1, 21)。只用来区分 GLFW 与 SDL3 两代。"""
+    m = re.match(r"(\d+)(?:\.(\d+))?", ver or "")
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+
+
+def _sdl_rows(cfg_env: dict, inherited: str, wayland: bool, niri: bool) -> list:
+    """SDL_VIDEO_DRIVER 的三个来源：启动器注入、终端会话继承、配置里写了还没生效。"""
+    own = cfg_env.get("SDL_VIDEO_DRIVER")
+    if own:
+        return [(OK, f"SDL_VIDEO_DRIVER={own} (settings.json env)")]
+    if inherited:
+        return [(OK, f"SDL_VIDEO_DRIVER={inherited} (inherited from the session)")]
+    if niri:
+        return [(WARN, "SDL_VIDEO_DRIVER is in niri config but not in this shell;"
+                      " niri exports environment{} only at startup, so relogin niri")]
+    if wayland:
+        return [(WARN, "Wayland session but SDL_VIDEO_DRIVER is unset;"
+                      " set it in settings.json env, or in niri's environment{} + relogin")]
+    return [(OK, "SDL_VIDEO_DRIVER unset (non-Wayland session; default is fine)")]
 
 
 def _meminfo() -> tuple[int, int]:
@@ -161,13 +202,14 @@ def run(vid: str | None, meta, settings: dict) -> int:
     rows += _java_report(settings, version)
 
     env = (cfg.get("env") or {})
-    if env.get("SDL_VIDEO_DRIVER"):
-        rows.append((OK, f"SDL_VIDEO_DRIVER={env['SDL_VIDEO_DRIVER']}"))
-    elif os.environ.get("WAYLAND_DISPLAY"):
-        rows.append((WARN, "Wayland session but SDL_VIDEO_DRIVER=wayland is unset;"
-                          " 1.13+ may fall back to XWayland; set SDL_VIDEO_DRIVER in settings.json"))
-    else:
-        rows.append((OK, "SDL_VIDEO_DRIVER unset (non-Wayland session; default is fine)"))
+    rows += _sdl_rows(env, os.environ.get("SDL_VIDEO_DRIVER") or "",
+                      bool(os.environ.get("WAYLAND_DISPLAY")), _niri_sdl())
+    # 26.3 之前窗口和输入走 GLFW，SDL 那两个变量根本不参与初始化
+    if (version and os.environ.get("WAYLAND_DISPLAY")
+            and _mc_num(version.get("id", "")) < (26, 3)):
+        rows.append((WARN, "this version is GLFW-based (SDL3 only from 26.3),"
+                          " so SDL_VIDEO_DRIVER does nothing here; for native Wayland add"
+                          " -Dorg.lwjgl.glfw.libname=/usr/lib/libglfw.so"))
     if "MESA_LOADER_DRIVER_OVERRIDE" in env:
         rows.append((OK, f"MESA_LOADER_DRIVER_OVERRIDE={env['MESA_LOADER_DRIVER_OVERRIDE']}"))
 
