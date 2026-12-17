@@ -40,6 +40,28 @@ def _niri_sdl(root: Path | None = None) -> bool:
     return False
 
 
+def _wayland_rows(ver: str, wayland: bool, jvm: str) -> list:
+    """按 MC 三代窗口后端给「原生 Wayland」的正确做法，别让 SDL 变量背锅。
+
+    < 26.1  LWJGL 绑的 GLFW 3.3，编译时没带 Wayland 后端 → 换系统 GLFW / 装 WayGL 模组
+    26.1+  LWJGL 3.4.1 + GLFW 3.4，Mojang 自己给了开关 → -DMC_DEBUG_PREFER_WAYLAND
+    26.3+  换成 SDL3，Linux 上自己优先 Wayland → 合成器缺 fifo-v1 才需要 SDL_VIDEO_DRIVER 兜底
+    """
+    if not wayland or not ver:
+        return []
+    num = _mc_num(ver)
+    if num >= (26, 3):
+        return [(OK, "SDL3 backend: Linux prefers Wayland by itself; only when the log says"
+                     " the compositor lacks fifo-v1 force it with SDL_VIDEO_DRIVER=wayland")]
+    if num >= (26, 1):
+        if "MC_DEBUG_PREFER_WAYLAND" in jvm:
+            return [(OK, "GLFW 3.4 + MC_DEBUG_PREFER_WAYLAND: native Wayland already on")]
+        return [(WARN, "GLFW-era build: SDL_VIDEO_DRIVER does nothing here;"
+                       " add -DMC_DEBUG_ENABLED=true -DMC_DEBUG_PREFER_WAYLAND=true to jvm_args")]
+    return [(WARN, "pre-26.1 GLFW 3.3 has no Wayland backend; use a system GLFW built for Wayland"
+                   " (-Dorg.lwjgl.glfw.libname=/usr/lib/libglfw.so) or the WayGL mod")]
+
+
 def _mc_num(ver: str) -> tuple[int, int]:
     """粗比版本号：'26.2' -> (26, 2)，'1.21.1' -> (1, 21)。只用来区分 GLFW 与 SDL3 两代。"""
     m = re.match(r"(\d+)(?:\.(\d+))?", ver or "")
@@ -204,12 +226,9 @@ def run(vid: str | None, meta, settings: dict) -> int:
     env = (cfg.get("env") or {})
     rows += _sdl_rows(env, os.environ.get("SDL_VIDEO_DRIVER") or "",
                       bool(os.environ.get("WAYLAND_DISPLAY")), _niri_sdl())
-    # 26.3 之前窗口和输入走 GLFW，SDL 那两个变量根本不参与初始化
-    if (version and os.environ.get("WAYLAND_DISPLAY")
-            and _mc_num(version.get("id", "")) < (26, 3)):
-        rows.append((WARN, "this version is GLFW-based (SDL3 only from 26.3),"
-                          " so SDL_VIDEO_DRIVER does nothing here; for native Wayland add"
-                          " -Dorg.lwjgl.glfw.libname=/usr/lib/libglfw.so"))
+    rows += _wayland_rows(version.get("id", "") if version else "",
+                          bool(os.environ.get("WAYLAND_DISPLAY")),
+                          " ".join(str(a) for a in (cfg.get("jvm_args") or [])))
     if "MESA_LOADER_DRIVER_OVERRIDE" in env:
         rows.append((OK, f"MESA_LOADER_DRIVER_OVERRIDE={env['MESA_LOADER_DRIVER_OVERRIDE']}"))
 

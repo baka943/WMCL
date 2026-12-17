@@ -27,8 +27,8 @@ HINTS = [
      "Java too new: switch back to the JDK this MC version asks for"),
     (r"Pixel format not accelerated|GLFW error|Failed to create window",
      "Graphics init failed: HD4600 needs MESA_LOADER_DRIVER_OVERRIDE=crocus;"
-     " native Wayland needs -Dorg.lwjgl.glfw.libname=/usr/lib/libglfw.so"
-     " (26.3+ takes SDL_VIDEO_DRIVER=wayland instead)"),
+     " native Wayland needs -DMC_DEBUG_PREFER_WAYLAND=true (26.1+),"
+     " SDL_VIDEO_DRIVER=wayland only helps 26.3+"),
     (r"Unsupported OS|EXCEPTION_ACCESS_VIOLATION",
      "JVM-level crash: remove custom JVM args first (especially -XX and -Dorg.lwjgl) and retry"),
 ]
