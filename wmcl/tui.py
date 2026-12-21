@@ -519,6 +519,7 @@ class TUI:
         self._login_done_at: float | None = None   # 流程结束打点：成功/失败各停留一会儿再自动关弹窗
         self._need_relogin = False           # 日志里已经出现 token 失效
         self._relogin_asked = False          # 首次发现时已弹过确认，别每帧都问
+        self._relogin_relaunch = False       # 失效检测触发的重登：成功后接着重启当前实例
         self.mod_sel = 0
         self.mod_offset = 0
         self.refresh()
@@ -876,6 +877,7 @@ class TUI:
         if self._need_relogin and not self._relogin_asked and self._modal is None:
             self._relogin_asked = True
             if self.confirm(text.t("confirm.relogin")):
+                self._relogin_relaunch = True     # 重登成功后自动把这个实例再启动起来
                 self.open_login_flow()
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
@@ -1995,6 +1997,7 @@ class TUI:
         self._login_progress = []
         self._need_relogin = False
         self._relogin_asked = False
+        self._relogin_relaunch = False
         self._login_done_at = None
         self._need_frame = True
         self.refresh()
@@ -2003,7 +2006,8 @@ class TUI:
         """Flow finished: let the result linger, then dismiss the modal on its own.
 
         A success vanishes after a short beat; a failure stays long enough to read the
-        reason. Any key still closes it immediately (see _on_key_login_modal).
+        reason. Any key still closes it immediately (see _on_key_login_modal). When the
+        re-sign-in was triggered by a rejected token, a success relaunches the instance.
         """
         if self._modal != "login" or not self._login_flow_done():
             return
@@ -2013,8 +2017,13 @@ class TUI:
         dwell = 1.2 if self._login_result else 3.0
         if now - self._login_done_at >= dwell:
             ok = self._login_result is not None
+            relaunch = ok and self._relogin_relaunch
             self._close_login_flow()
             self.toast(text.t("msg.signed_in") if ok else text.t("err.login_failed"))
+            if relaunch:
+                row = self.current()
+                if row:
+                    self.start_game(row)
 
     def relogin(self) -> bool:
         """Blocking re-sign-in used by act_launch: open the inline flow, wait for the thread, report success.
