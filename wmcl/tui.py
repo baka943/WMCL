@@ -516,6 +516,7 @@ class TUI:
         self._login_progress: list[str] = []
         self._login_result: dict | None = None
         self._login_error: str | None = None
+        self._login_done_at: float | None = None   # 流程结束打点：成功/失败各停留一会儿再自动关弹窗
         self._need_relogin = False           # 日志里已经出现 token 失效
         self._relogin_asked = False          # 首次发现时已弹过确认，别每帧都问
         self.mod_sel = 0
@@ -1953,6 +1954,7 @@ class TUI:
         self._login_progress = []
         self._login_result = None
         self._login_error = None
+        self._login_done_at = None
         self._need_frame = True
         try:
             dc = auth.request_device_code(client_id)
@@ -1966,8 +1968,11 @@ class TUI:
         auth.copy_to_clipboard(code)
 
         def _run() -> None:
+            # 复用这里请求到的同一个 dc：不再调 login() 二次申请设备码、二次开浏览器，
+            # 否则弹窗显示的码和轮询会话对不上，授权完也一直停在 waiting。
             try:
-                self._login_result = auth.login(client_id, out=self._login_progress.append)
+                self._login_result = auth.complete_signin(client_id, self._login_dc,
+                                                         out=self._login_progress.append)
             except auth.AuthError as exc:
                 self._login_error = str(exc)
             except Exception as exc:                # 网络/解析/未预期的异常都落进弹窗，别让线程静默死掉
@@ -1978,6 +1983,9 @@ class TUI:
         return True
 
     def _login_flow_done(self) -> bool:
+        # 两种结束态：后台线程跑完；或入口就失败（error 已落、task 仍是 None）。
+        if self._login_result is not None or self._login_error is not None:
+            return True
         return self._login_task is not None and not self._login_task.is_alive()
 
     def _close_login_flow(self) -> None:
@@ -1987,8 +1995,26 @@ class TUI:
         self._login_progress = []
         self._need_relogin = False
         self._relogin_asked = False
+        self._login_done_at = None
         self._need_frame = True
         self.refresh()
+
+    def _auto_close_login(self, now: float) -> None:
+        """Flow finished: let the result linger, then dismiss the modal on its own.
+
+        A success vanishes after a short beat; a failure stays long enough to read the
+        reason. Any key still closes it immediately (see _on_key_login_modal).
+        """
+        if self._modal != "login" or not self._login_flow_done():
+            return
+        if self._login_done_at is None:
+            self._login_done_at = now
+            return
+        dwell = 1.2 if self._login_result else 3.0
+        if now - self._login_done_at >= dwell:
+            ok = self._login_result is not None
+            self._close_login_flow()
+            self.toast(text.t("msg.signed_in") if ok else text.t("err.login_failed"))
 
     def relogin(self) -> bool:
         """Blocking re-sign-in used by act_launch: open the inline flow, wait for the thread, report success.
@@ -2522,6 +2548,7 @@ class TUI:
                     self.scr.flush()
                     last, sec = now, int(now)
                     self._need_frame = False
+                self._auto_close_login(now)
                 # 有子进程在吐日志就勤快点收；没有就 0.5s 醒一次，别空转
                 key = self.term.key(0.15 if alive else 0.5)
                 if key is not None:

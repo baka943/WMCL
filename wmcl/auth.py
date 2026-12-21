@@ -624,26 +624,14 @@ def ensure_fresh(account: dict, out=print) -> dict:
 
 # ------------------------------------------------------------------ 对外入口
 
-def login(client_id: str, out=print) -> dict:
-    if not client_id:
-        raise MissingClientId("Missing client_id; see `wmcl login --help`")
-    out(f"  using client_id {client_id[:8]}... (public client, device code flow)")
-    dc = request_device_code(client_id)
-    uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
-    code = dc.get("user_code") or ""
-    opened = open_browser(uri)
-    copied = copy_to_clipboard(code)
-    out("")
-    if opened:
-        out("  opened the authorization page in your default browser.")
-    else:
-        out(f"  1) open in a browser: {uri}")
-    if copied:
-        out(f"  2) code copied to the clipboard, paste it in: {code}")
-    else:
-        out(f"  2) enter the code: {code}")
-    out("")
-    out("  sign-in continues automatically once authorized; keep this terminal open...")
+def complete_signin(client_id: str, dc: dict, out=print) -> dict:
+    """Exchange an already-issued device-code response for a stored account.
+
+    Shared by the CLI `login` command and the TUI inline flow: the caller owns the
+    device-code request (and opening the browser), this side only polls and trades
+    tokens. Reusing one dc keeps the code shown in the UI and the polled session in
+    agreement — a second request would mint a code the user never authorized.
+    """
     tok = poll_device_token(client_id, dc["device_code"],
                            int(dc.get("interval", 5)), int(dc.get("expires_in", 900)), out)
 
@@ -670,3 +658,26 @@ def login(client_id: str, out=print) -> dict:
     out(f"  signed in: {account['name']} ({account['uuid']})")
     out(f"  MC token valid for {expires_in // 3600}h; launches won't touch Microsoft endpoints until then")
     return account
+
+
+def login(client_id: str, out=print) -> dict:
+    if not client_id:
+        raise MissingClientId("Missing client_id; see `wmcl login --help`")
+    out(f"  using client_id {client_id[:8]}... (public client, device code flow)")
+    dc = request_device_code(client_id)
+    uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
+    code = dc.get("user_code") or ""
+    opened = open_browser(uri)
+    copied = copy_to_clipboard(code)
+    out("")
+    if opened:
+        out("  opened the authorization page in your default browser.")
+    else:
+        out(f"  1) open in a browser: {uri}")
+    if copied:
+        out(f"  2) code copied to the clipboard, paste it in: {code}")
+    else:
+        out(f"  2) enter the code: {code}")
+    out("")
+    out("  sign-in continues automatically once authorized; keep this terminal open...")
+    return complete_signin(client_id, dc, out)
