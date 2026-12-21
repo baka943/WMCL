@@ -1808,8 +1808,14 @@ class TUI:
                 sep_y = y0 + body_rows + 1
                 scr.put(x0, sep_y, "├" + "─" * (win_w - 2) + "┤", TITLE)
                 btn_y = sep_y + 1
-                scr.put(x0 + 2, btn_y, yes, REVERSE)
-                scr.put(x0 + win_w - 2 - dwidth(no), btn_y, no, 0)
+                # 两个按钮中心分别坐在浮窗宽度的 1/4 与 3/4 四等分线上
+                yes_w, no_w = dwidth(yes), dwidth(no)
+                yes_x = x0 + max(2, win_w // 4 - yes_w // 2)
+                no_x = x0 + min(win_w - 2 - no_w, 3 * win_w // 4 - no_w // 2)
+                if no_x < yes_x + yes_w + 2:      # 窄窗放不下：退回靠左 / 靠右
+                    yes_x, no_x = x0 + 2, x0 + win_w - 2 - no_w
+                scr.put(yes_x, btn_y, yes, REVERSE)
+                scr.put(no_x, btn_y, no, 0)
                 scr.flush()
                 term.cursor(False)               # 不需要插入点，光标留着只会闪
                 key = term.key(0.5)
@@ -2041,7 +2047,7 @@ class TUI:
         win_h = len(body) + 2
         x0 = max(0, (w - win_w) // 2)
         y0 = max(1, (h - win_h) // 2)
-        scr.fill(x0, y0, win_w, win_h)
+        scr.fill_rect(x0, y0, win_w, win_h)
         self._modal_frame(x0, y0, win_w, win_h,
                           text.t("login.title"), "", TITLE, sep=False)
         for i, line in enumerate(body):

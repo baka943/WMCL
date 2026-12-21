@@ -561,6 +561,11 @@ class Screen:
         for i in range(width):
             self.put(x + i, y, ch, style)
 
+    def fill_rect(self, x: int, y: int, width: int, height: int,
+                  ch: str = " ", style: int = 0) -> None:
+        for i in range(height):
+            self.fill(x, y + i, width, ch, style)
+
     def hline(self, y: int, ch: str = "─", style: int = 0) -> None:
         self.put(0, y, ch * self.w, style)
 
