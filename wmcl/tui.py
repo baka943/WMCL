@@ -509,6 +509,15 @@ class TUI:
         self._game_rev = 0
         self._game_done = False
         self._need_frame = True              # 主循环的节流标志：有事就立刻重画
+        # 内联登录：device code 在后台线程轮询，弹窗叠加在主界面之上，不挂起终端
+        self._modal: str | None = None        # None / "login"
+        self._login_task: threading.Thread | None = None
+        self._login_dc: dict | None = None
+        self._login_progress: list[str] = []
+        self._login_result: dict | None = None
+        self._login_error: str | None = None
+        self._need_relogin = False           # 日志里已经出现 token 失效
+        self._relogin_asked = False          # 首次发现时已弹过确认，别每帧都问
         self.mod_sel = 0
         self.mod_offset = 0
         self.refresh()
@@ -862,8 +871,15 @@ class TUI:
             for i, (s, st) in enumerate(self._log_fill(g, iw, self.log_line,
                                                        self.log_seg, body_h)):
                 scr.put_line(x, body_y + i, clip(s, iw), st, iw)
+        # 日志里服务端拒了 token：首次弹确认直接进登录流程；之后底栏留一行按键提示
+        if self._need_relogin and not self._relogin_asked and self._modal is None:
+            self._relogin_asked = True
+            if self.confirm(text.t("confirm.relogin")):
+                self.open_login_flow()
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
+        elif self._need_relogin:
+            scr.put(1, h - 1, fit(" " + text.t("msg.relogin_hint"), w - 1), WARN)
         else:
             self.hints(h - 1, w - 1, HINTS_LOG)
 
@@ -997,6 +1013,7 @@ class TUI:
             return
         if g.rev != self._game_rev:
             self._game_rev = g.rev
+            self._scan_relogin(g)
             self.scr.invalidate()
         if g.rc is not None and not self._game_done:
             self._game_done = True
@@ -1753,20 +1770,23 @@ class TUI:
 
 
     def confirm(self, label: str) -> bool:
-        """Modal yes/no dialog: y/Y or Enter confirms, n/N or ESC cancels.
+        """Modal yes/no dialog: question in the body, a divider above the two buttons,
+        [Y] es highlighted on the left, (N) o on the right.
 
         No timeout: a question that erases itself after three seconds silently answers "no",
         and the one caller that needs an answer (expired token) is the one where guessing hurts.
         """
         scr, term = self.scr, self.term
         size = (0, 0)
+        yes, no = text.t("btn.yes"), text.t("btn.no")
         try:
             while True:
                 scr.resize()
                 h, w = scr.h, max(1, scr.w - 1)
-                win_w = max(8, min(max(48, dwidth(label) + 8), w - 2))   # 窄终端也别画到框外
-                body = wrap(label, max(4, win_w - 4)) or [""]
-                win_h = len(body) + 2            # 顶边 + 正文若干行 + 底边（提示嵌在底边里）
+                win_w = max(30, min(max(dwidth(label) + 8, dwidth(yes) + dwidth(no) + 10), w - 2))
+                body = wrap(label, max(6, win_w - 4)) or [label]
+                body_rows = len(body)
+                win_h = 1 + body_rows + 1 + 1 + 1   # 顶边 + 正文 + 分隔线 + 按钮行 + 底边
                 x0 = max(0, (w - win_w) // 2)
                 y0 = max(1, (h - win_h) // 2)
                 if (scr.w, scr.h) != size:       # 背后铺主界面，之后每帧只重画浮窗
@@ -1774,15 +1794,22 @@ class TUI:
                     size = (scr.w, scr.h)
                 for yy in range(win_h):          # 抹掉上一帧浮窗
                     scr.fill(x0, y0 + yy, win_w)
-                self._modal_frame(x0, y0, win_w, win_h,
-                                  clip(text.t("dialog.confirm"), max(4, win_w - 6)),
-                                  "", TITLE, sep=False)
+                # 边框
+                scr.put(x0, y0, "╭" + "─" * (win_w - 2) + "╮", TITLE)
+                for i in range(1, win_h - 1):
+                    scr.put(x0, y0 + i, "│", TITLE)
+                    scr.put(x0 + win_w - 1, y0 + i, "│", TITLE)
+                scr.put(x0, y0 + win_h - 1, "╰" + "─" * (win_w - 2) + "╯", TITLE)
+                # 顶边通用标题；问句折行全放正文
+                scr.put(x0 + 1, y0, " " + text.t("dialog.confirm") + " ", TITLE)
                 for i, line in enumerate(body):
                     scr.put(x0 + 2, y0 + 1 + i, clip(line, win_w - 4), 0)
-                foot = " " + text.t("hint.confirm") + " "
-                if dwidth(foot) <= win_w - 4:
-                    scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1,
-                            foot, MUTED)
+                # 分隔线 + 底部两个按钮：yes 反白居左，no 普通靠右
+                sep_y = y0 + body_rows + 1
+                scr.put(x0, sep_y, "├" + "─" * (win_w - 2) + "┤", TITLE)
+                btn_y = sep_y + 1
+                scr.put(x0 + 2, btn_y, yes, REVERSE)
+                scr.put(x0 + win_w - 2 - dwidth(no), btn_y, no, 0)
                 scr.flush()
                 term.cursor(False)               # 不需要插入点，光标留着只会闪
                 key = term.key(0.5)
@@ -1903,24 +1930,126 @@ class TUI:
         # 日志一律由 logpipe 接管，界面不挂起
         self.start_game(row)
 
-    def relogin(self) -> bool:
-        """Suspend the UI, run `wmcl login`, then report whether a usable token landed.
+    # ------------------------------------------------------------ 内联登录
+    def open_login_flow(self) -> bool:
+        """Start the device-code flow in a background thread; the modal shows progress without suspending the UI.
 
-        Compared by expires_at: a failed or cancelled device-code flow leaves the account
-        untouched, so the caller can stop instead of launching with a dead token.
+        The old route suspended the TUI and ran `wmcl login` as a CLI child; this keeps the
+        whole flow inside the alternate screen, so the user never types a shell command.
         """
         try:
-            auth.resolve_client_id()               # login 与 launch 用同一个 id，别再撞 invalid_grant
+            client_id, _ = auth.resolve_client_id()   # login 与 launch 用同一个 id
         except auth.MissingClientId:
             self.toast(text.t("err.need_client_id"))
             return False
-        before = int((auth.active_account() or {}).get("expires_at", 0))
-        rc = self.external(["login"], text.t("act.login"))
+        self._modal = "login"
+        self._login_dc = None
+        self._login_progress = []
+        self._login_result = None
+        self._login_error = None
+        self._need_frame = True
+        try:
+            dc = auth.request_device_code(client_id)
+        except (auth.AuthError, OSError) as exc:
+            self._login_error = f"{type(exc).__name__}: {exc}"
+            return True
+        self._login_dc = dc
+        uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
+        code = dc.get("user_code") or ""
+        auth.open_browser(uri)
+        auth.copy_to_clipboard(code)
+
+        def _run() -> None:
+            try:
+                self._login_result = auth.login(client_id, out=self._login_progress.append)
+            except auth.AuthError as exc:
+                self._login_error = str(exc)
+            except Exception as exc:                # 网络/解析/未预期的异常都落进弹窗，别让线程静默死掉
+                self._login_error = f"{type(exc).__name__}: {exc}"
+
+        self._login_task = threading.Thread(target=_run, daemon=True, name="wmcl-login")
+        self._login_task.start()
+        return True
+
+    def _login_flow_done(self) -> bool:
+        return self._login_task is not None and not self._login_task.is_alive()
+
+    def _close_login_flow(self) -> None:
+        self._modal = None
+        self._login_task = None
+        self._login_dc = None
+        self._login_progress = []
+        self._need_relogin = False
+        self._relogin_asked = False
+        self._need_frame = True
         self.refresh()
-        acc = auth.active_account() or {}
-        ok = rc == 0 and int(acc.get("expires_at", 0)) > before
+
+    def relogin(self) -> bool:
+        """Blocking re-sign-in used by act_launch: open the inline flow, wait for the thread, report success.
+
+        A failed or cancelled flow leaves the account untouched, so the caller stops instead of
+        launching with a dead token.
+        """
+        if not self.open_login_flow():
+            return False
+        while self._login_task is not None and self._login_task.is_alive():
+            time.sleep(0.1)
+            self._draw_login_modal()
+            self.scr.flush()
+        ok = self._login_result is not None
+        self._close_login_flow()
         self.toast(text.t("msg.signed_in") if ok else text.t("err.login_failed"))
         return ok
+
+    def _on_key_login_modal(self, key: str) -> bool:
+        """Modal keys: cancel while waiting; any key dismisses after the flow finished."""
+        done = self._login_flow_done()
+        if done:
+            self._close_login_flow()
+            return True
+        if key in (ESC, "q", "n", "N"):
+            # 线程留着自己收尾：账号不刷新，弹窗关掉。取消不算失败提示。
+            self._close_login_flow()
+        return True
+
+    def _draw_login_modal(self) -> None:
+        """Overlay the sign-in dialog on top of the current view; thread progress feeds it."""
+        scr, term = self.scr, self.term
+        h, w = scr.h, max(1, scr.w - 1)
+        dc = self._login_dc or {}
+        uri = dc.get("verification_uri_complete") or dc.get("verification_uri") or ""
+        code = dc.get("user_code") or ""
+        body = [text.t("login.browser")]
+        if uri:
+            body.append(uri)
+        if code:
+            body.append(text.tf("login.code", code=code))
+        body.append("")
+        for line in self._login_progress[-2:]:
+            body.append(line)
+        done = self._login_flow_done()
+        if self._login_result:
+            body.append(text.tf("login.done", name=self._login_result.get("name", "")))
+        elif self._login_error:
+            body.append(self._login_error)
+        elif done:
+            body.append(text.t("err.login_failed"))
+        else:
+            body.append(text.t("login.waiting"))
+
+        win_w = min(max(46, dwidth(uri) + 6), w - 4)
+        win_h = len(body) + 2
+        x0 = max(0, (w - win_w) // 2)
+        y0 = max(1, (h - win_h) // 2)
+        scr.fill(x0, y0, win_w, win_h)
+        self._modal_frame(x0, y0, win_w, win_h,
+                          text.t("login.title"), "", TITLE, sep=False)
+        for i, line in enumerate(body):
+            style = OK if self._login_result else (WARN if self._login_error else 0)
+            scr.put(x0 + 2, y0 + 1 + i, clip(line, win_w - 4), style)
+        foot = " " + (text.t("login.continue") if done else text.t("login.esc")) + " "
+        if dwidth(foot) <= win_w - 4:
+            scr.put(x0 + max(2, (win_w - dwidth(foot)) // 2), y0 + win_h - 1, foot, MUTED)
 
     def start_game(self, row: dict) -> None:
         """Launch the game in the background with its log buffered; the UI never suspends and g opens the view.
@@ -1929,6 +2058,7 @@ class TUI:
             return self.toast(text.t("msg.game_running"))
         env = os.environ.copy()
         env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        env["WMCL_TUI"] = "1"              # 子进程知道自己挂在 TUI 里：失败提示引导按 L，而不是敲命令
         argv = [sys.executable, "-m", "wmcl", "launch", str(row["dir"])]
         try:
             self.game = logpipe.GameLog(argv, env=env, cwd=ROOT,
@@ -2381,6 +2511,8 @@ class TUI:
                 if (self._need_frame or self.scr.dirty or int(now) != sec
                         or now - last >= (0.15 if alive else 1.0)):
                     self.draw()
+                    if self._modal == "login":
+                        self._draw_login_modal()
                     self.scr.flush()
                     last, sec = now, int(now)
                     self._need_frame = False
@@ -2409,6 +2541,8 @@ class TUI:
         """
         if key == CTRL_C:
             return False
+        if self._modal == "login":
+            return self._on_key_login_modal(key)
         view = self.view()
         if view == "log":
             return self._on_key_log(key)
@@ -2424,8 +2558,8 @@ class TUI:
         if key == "q":
             return False                      # 和主界面一致：q 退出程序
         if key == "L":
-            # 启动报「sign in again」时就地重登，不用退回主界面再来一遍
-            self.relogin()
+            # 启动报「sign in again」时就地重登，流程全在 TUI 内完成
+            self.open_login_flow()
             return True
         if not g:
             return True
@@ -2534,6 +2668,22 @@ class TUI:
         self._set_log_source(src)
         self.push("log")
 
+    # 日志里出现这些片段，就说明当前账号在服务端不认 / 续不了，需要重登
+    _TOKEN_BAD = ("token rejected by the server", "account token unusable",
+                  "sign in again", "token expired and there is no refresh_token",
+                  "account has no token")
+
+    def _scan_relogin(self, g) -> None:
+        """Look at the last dozen lines for an account-rejection message; set _need_relogin."""
+        if g is None:
+            return
+        try:
+            lines = [g.line(i).lower() for i in range(max(0, g.count() - 12), g.count())]
+        except Exception:
+            return
+        if any(mark in s for s in lines for mark in self._TOKEN_BAD):
+            self._need_relogin = True
+
     def _set_log_source(self, src) -> None:
         """Point the log view at another source and reset its scroll position."""
         self._logsrc = src
@@ -2542,11 +2692,12 @@ class TUI:
         self._log_segs.clear()
         self._log_sty.clear()
         self._log_base = getattr(src, "base", 0)
+        self._scan_relogin(src)
 
     def _login(self) -> None:
-        """L: suspend the UI, run login, then refresh account info.
+        """L: open the inline sign-in flow, then refresh account info.
         """
-        self.external(["login"], text.t("act.login"))
+        self.open_login_flow()
         self.refresh()
 
     def _open_instance_dir(self) -> None:

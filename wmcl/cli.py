@@ -154,7 +154,11 @@ def cmd_launch(args) -> int:
         account = auth.ensure_fresh(account)
     except auth.AuthError as exc:
         print(f"Account token unusable: {exc}")
-        print(f"Sign in again: wmcl login   (account {account.get('name') or account.get('uuid')})")
+        who = account.get("name") or account.get("uuid")
+        if os.environ.get("WMCL_TUI"):
+            print(f"Sign in again in the launcher: press L   (account {who})")
+        else:
+            print(f"Sign in again: wmcl login   (account {who})")
         return 3
     return launch(args.version, meta, settings, account=account,
                   width=args.width, height=args.height)
