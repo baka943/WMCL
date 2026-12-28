@@ -7,9 +7,11 @@ Layout (btop style: three titled boxes)
     │ ▀▀▀▀▀▀▀▀        │ │ ▸ survival  │ │ version / mem  │
     │ Steve           │ │   test      │ │ JVM args       │
 
-Left column is stacked: avatar on top (8 cols x 4 rows, half-block glyphs with
-two colors), account info below. Premium accounts use the player skin face;
-offline accounts use a fixed magenta/black checkerboard and never touch the net.
+Left column is stacked: avatar on top (8 cols x 4 rows), account info below.
+The avatar is half-block glyphs by default and, where the terminal takes sixel
+(sixel.py), the same 8x4 cells repainted as real pixels on top of them.
+Premium accounts use the player skin face; offline accounts use a fixed
+magenta/black checkerboard and never touch the net.
 All copy is English and lives in text.py; the UI has no language switch.
 
 Long tasks (install / settings / doctor) hand the terminal to the child and come
@@ -42,17 +44,43 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import (__version__, auth, config, crash as crash_mod, instance as instance_cfg,
-               java as java_mod, logpipe, skin, tailfile, text)
+from . import (__version__, config, crash as crash_mod, instance as instance_cfg,
+               logpipe, skin, tailfile, text)
+from . import sixel as sixel_mod
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
                    LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
                    Screen, Term, char_width, clip, crop_around, dwidth, fit,
                    rgb, tail_fit, wrap)
 from . import ansi, theme
 from .config import Paths
-from .doctor import run as run_doctor
-from .meta import Meta
-from .net import Downloader
+
+class _LazyModule:
+    """按需 import 的模块代理。
+
+    auth（~15 ms）只在登录/账号相关动作里碰，java（~4 ms）只在启动探测 JDK 时碰，
+    都不在首帧路径上；但它们在 tui.py 里被引用二十多次，逐个函数搬 import 既啰嗦又
+    容易漏。这里让 `auth.xxx` 第一次被访问时才真正导入，访问本身只是一次转发。
+    """
+    __slots__ = ("_name", "_mod")
+
+    def __init__(self, name: str) -> None:
+        self._name, self._mod = name, None
+
+    def _load(self):
+        if self._mod is None:
+            from importlib import import_module
+            self._mod = import_module(self._name, __package__)
+        return self._mod
+
+    def __getattr__(self, attr: str):
+        return getattr(self._load(), attr)
+
+    def __repr__(self) -> str:
+        return f"<lazy module {self._name}>"
+
+
+auth = _LazyModule(".auth")
+java_mod = _LazyModule(".java")
 
 ROOT = Path(__file__).resolve().parent.parent
 MIN_W, MIN_H = 56, 14
@@ -478,12 +506,23 @@ class TUI:
         self.sel = 0
         self.offset = 0
         self.instances: list[dict] = []
+        # meta -> net（~20 ms）只在真正要用版本清单时才导入，首帧不需要
+        from .meta import Meta
+        from .net import Downloader
         self.meta = Meta(Downloader())
         self.settings = config.load_settings()
         self._theme = {"kind": "builtin", "name": text.t("word.builtin"), "error": None}
         self._theme_err = None
         self._avatar_key: str | None = None
         self._avatar_px: list | None = None
+        # sixel 头像：格位矩形 (x, y, rows, cols)、本帧画过没有、上一帧的矩形
+        self._sixel = False                  # 终端能画 sixel 且尺寸问到了
+        self._sixel_cell = (8, 16)           # 一格多少像素
+        self._avatar_rect: tuple[int, int, int, int] | None = None
+        self._sixel_rect: tuple[int, int, int, int] | None = None
+        self._sixel_key: tuple | None = None
+        self._sixel_cache: tuple | None = None
+        self._avatar_cells: list = []
         self._log_cache: dict[str, tuple[float, int, list[str]]] = {}
         self._jmaj: dict[str, int] = {}      # java 路径 → major，省得每帧跑 -version
         self._jneed: dict[str, int] = {}     # 版本 id → 需要的 java major，别每帧走 json
@@ -1219,14 +1258,106 @@ class TUI:
         scr.put(max(0, scr.w - 1 - dwidth(tail) - 1), 0, tail, MUTED)
 
     def _draw_avatar(self, x: int, y: int, cells: list, width: int = 8) -> None:
+        self._avatar_cells = cells
         for r, row in enumerate(cells[:4]):
             for c, (top, bottom) in enumerate(row[:width]):
                 self.scr.put(x + c, y + r, "▀", rgb(top, bottom))
+        # sixel 之后还要在这块格子上再糊一层真像素；半块字符留着当兜底（图发不出去时照样有人脸）
+        self._avatar_rect = ((x, y, min(4, len(cells)), min(width, 8))
+                             if self._sixel else None)
+
+    # ------------------------------------------------------------ sixel 头像
+    def _init_sixel(self) -> None:
+        """One-time: is this terminal able to take sixel, and how big is one cell?
+
+        Runs once after the alternate screen is up. The cell-size query writes CSI 16 t
+        and reads the answer back, so it must happen before the key loop: any byte it
+        swallows here would otherwise be a keystroke.
+        """
+        mode = str(self.settings.get("avatar") or "auto").strip().lower()
+        self._sixel = False
+        if mode in ("blocks", "half", "ansi", "off", "0", "false"):
+            return
+        if mode != "sixel" and not sixel_mod.supported():
+            return
+        cell = sixel_mod.cell_size(self.term.fd, self.scr.w, self.scr.h)
+        if cell is None:
+            if mode != "sixel":
+                return                            # 问不到格宽就别赌，半块字符错得非常离谱
+            cell = (8, 16)                        # 用户点名要 sixel：按 VGA 8x16 试一把
+        self._sixel_cell = cell
+        self._sixel = True
+
+    def _sixel_data(self, cols: int, rows: int) -> str:
+        """Encode the 8x8 face at cols*cell_w x rows*cell_h pixels, cached until it changes."""
+        cw, ch = self._sixel_cell
+        cells = self._avatar_cells
+        tag = (id(cells), cols, rows, cw, ch)
+        cache = getattr(self, "_sixel_cache", None)
+        if cache and cache[0] == tag:
+            return cache[1]
+        grid = []
+        for row in cells[:rows]:
+            grid.append([c[0] for c in row[:8]])      # 上半像素
+            grid.append([c[1] for c in row[:8]])      # 下半像素
+        data = sixel_mod.encode(sixel_mod.scale(grid, cols * cw, rows * ch))
+        self._sixel_cache = (tag, data)
+        return data
+
+    def _sixel_after(self) -> None:
+        """Overlay the sixel avatar after the text has been written.
+
+        Sixel sits under the text layer, so every frame that rewrote the avatar's rows
+        painted over it; only those frames need the picture again. Leaving the view (or
+        hiding it under a dialog) instead forces a text repaint, because pixels left
+        behind by the previous frame are not something the cell diff knows about.
+        """
+        if not self._sixel:
+            return
+        scr = self.scr
+        rect, prev = self._avatar_rect, self._sixel_rect
+        if rect is None or self._modal is not None:
+            if prev is not None:
+                self._sixel_rect, self._sixel_key = None, None
+                scr.redraw_rows(prev[1], prev[1] + prev[2])
+            return
+        x, y, rows, cols = rect
+        key = (x, y, rows, cols, self._avatar_key, id(self._avatar_px))
+        if key == self._sixel_key and not any(r in scr.repainted for r in range(y, y + rows)):
+            return
+        data = self._sixel_data(cols, rows)
+        if not data:
+            return
+        self._sixel_key, self._sixel_rect = key, rect
+        ansi.write(f"\x1b[{y + 1};{x + 1}H" + data)
+        ansi.flush()
+
+    def _flush(self) -> None:
+        """Push one frame: characters first, then the avatar pixels on top of their cells."""
+        self.scr.flush()
+        self._sixel_after()
+
+    def _sixel_hide(self) -> None:
+        """Erase the picture before a blocking dialog is drawn.
+
+        Pixels are not cells: a modal that legitimately covers the avatar area would
+        still show the old face through its background, so blank the rectangle first
+        and let the cell diff repaint it afterwards.
+        """
+        if not self._sixel or self._sixel_rect is None:
+            return
+        x, y, rows, cols = self._sixel_rect
+        self._sixel_rect = self._sixel_key = None
+        ansi.write("\x1b[0m" + "".join(f"\x1b[{y + i + 1};{x + 1}H" + " " * cols
+                                       for i in range(rows)))
+        ansi.flush()
+        self.scr.redraw_rows(y, y + rows)
 
     # ------------------------------------------------------------ 整屏
     def draw(self) -> None:
         scr = self.scr
         w, h = max(1, scr.w - 1), scr.h
+        self._avatar_rect = None            # 这一帧还没画头像，视图切换时靠它擦掉上一帧的像素
         if scr.w < MIN_W or h < MIN_H:          # 按真实列数判断，56 列不该报“太小”
             scr.clear()
             scr.put(1, max(0, h // 2 - 1),
@@ -1696,6 +1827,7 @@ class TUI:
         """Single-line floating input: Enter confirms, ESC cancels; arrows / Home / End / Delete edit by character.
         """
         scr, term = self.scr, self.term
+        self._sixel_hide()
         buf, cur = default, len(default)  # buf 是整段文本，cur 是字符索引（不是显示列）
         fresh = bool(default) and select  # 预填整段选中：任意编辑先整段换掉
         term.cursor(True)                 # 输入框要看得见插入点，这里用真光标
@@ -1780,6 +1912,7 @@ class TUI:
         and the one caller that needs an answer (expired token) is the one where guessing hurts.
         """
         scr, term = self.scr, self.term
+        self._sixel_hide()
         size = (0, 0)
         yes, no = text.t("btn.yes"), text.t("btn.no")
         try:
@@ -1837,6 +1970,7 @@ class TUI:
         """Full-screen scrolling text; q / ESC returns.
         """
         scr, term = self.scr, self.term
+        self._sixel_hide()
         lines = body.splitlines() or [""]
         top = 0
         while True:
@@ -1866,6 +2000,7 @@ class TUI:
     def external(self, args: list[str], title: str, pause: bool = True) -> int:
         """Suspend the UI and run a child. pause=True waits for Enter at the end; editors return directly.
         """
+        self._sixel_hide()               # 像素不跟着 alt screen 走，交终端前先擦干净
         self.term.suspend()
         if pause:
             print(f"\n▶ {title}\n")
@@ -1951,6 +2086,7 @@ class TUI:
         except auth.MissingClientId:
             self.toast(text.t("err.need_client_id"))
             return False
+        self._sixel_hide()                  # 登录浮窗会盖住左栏，别让旧头像从弹窗里透出来
         self._modal = "login"
         self._login_dc = None
         self._login_progress = []
@@ -2036,7 +2172,7 @@ class TUI:
         while self._login_task is not None and self._login_task.is_alive():
             time.sleep(0.1)
             self._draw_login_modal()
-            self.scr.flush()
+            self._flush()
         ok = self._login_result is not None
         self._close_login_flow()
         self.toast(text.t("msg.signed_in") if ok else text.t("err.login_failed"))
@@ -2114,6 +2250,7 @@ class TUI:
         """Full-screen list picker: type to filter, arrows to move, Enter to accept, Esc to cancel.
         """
         scr, term = self.scr, self.term
+        self._sixel_hide()
         labels = [it[0] if isinstance(it, tuple) else it for it in items]
         values = [it[1] if isinstance(it, tuple) else it for it in items]
         sel = max(0, min(start, len(items) - 1)) if items else 0
@@ -2520,6 +2657,7 @@ class TUI:
     def act_doctor(self) -> None:
         row = self.current()
         vid = row["dir"] if row else None
+        from .doctor import run as run_doctor
         out = self.capture(lambda: run_doctor(vid, self.meta, self.settings))
         title = text.tf("msg.doctor", name=vid) if vid else text.t("act.doctor")
         self.show_text(title, out)
@@ -2538,6 +2676,7 @@ class TUI:
     # ------------------------------------------------------------ 主循环
     def run(self) -> int:
         self.term.enter()
+        self._init_sixel()               # 要在读键循环之前问格宽，否则响应会被当成按键吞掉
         clean = False
         try:
             last, sec = 0.0, -1
@@ -2548,15 +2687,29 @@ class TUI:
                 self._pump_game()
                 alive = bool(self.game and self.game.alive)
                 now = time.time()
-                # 空闲时一秒一帧就够了（顶栏只显示到秒）：原来 0.5s 无脑重画，老机器上一直在烧 CPU
-                if (self._need_frame or self.scr.dirty or int(now) != sec
-                        or now - last >= (0.15 if alive else 1.0)):
+                tick = int(now) != sec
+                # 整屏 draw() 一次 ~2.4 ms，只有真的变了才做：按键、脏标志、窗口重排、
+                # 登录弹窗（它叠在整屏之上，必须每帧重铺底）、游戏在跑（顶栏有活性要更新）。
+                # 原来空闲时靠 "now - last >= 1.0" 每秒整屏重画一遍，其实唯一会变的就是
+                # 顶栏那个秒数——顺带还把头像行标记成「重画过」，sixel 那层像素每秒重发一次。
+                full = (self._need_frame or self.scr.dirty or self._modal == "login"
+                        or (alive and now - last >= 0.15)
+                        or now - last >= 5.0)      # 兜底：外部程序把屏写花了，最多 5 秒自愈
+                if full:
                     self.draw()
                     if self._modal == "login":
                         self._draw_login_modal()
-                    self.scr.flush()
-                    last, sec = now, int(now)
+                    self._flush()
+                    last = now
                     self._need_frame = False
+                elif tick:
+                    # 空闲的每秒只重画顶栏右侧那一段时钟（~0.05 ms）；头像行没被动过，
+                    # _sixel_after 也就不会重发 DCS。
+                    self._draw_clock()
+                    self._flush()
+                    last = now
+                if tick:
+                    sec = int(now)
                 self._auto_close_login(now)
                 # 有子进程在吐日志就勤快点收；没有就 0.5s 醒一次，别空转
                 key = self.term.key(0.15 if alive else 0.5)

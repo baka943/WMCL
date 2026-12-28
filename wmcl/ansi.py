@@ -211,7 +211,13 @@ set_palette()
 
 # ---------------------------------------------------------------- 宽度
 @lru_cache(maxsize=4096)                     # 整屏重绘每字符都要问一次，表也不大，缓存了就省下来
+@lru_cache(maxsize=4096)
 def char_width(ch: str) -> int:
+    """Display width of one character: 2 for CJK / full-width / most emoji, else 1.
+
+    Cached: flush() asks once per glyph per frame, and east_asian_width() is a
+    dict lookup into a 16k-entry table we do not need to redo.
+    """
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
@@ -466,6 +472,7 @@ class Screen:
         self.w, self.h = term.size()
         self._buf: list[list[tuple[str, int] | None]] = []
         self._prev: list[list[tuple[str, int] | None]] | None = None
+        self.repainted: set[int] = set()      # 上一帧真正重写了哪些行（sixel 靠它决定是否重发）
         self.resize()
 
     def resize(self) -> None:
@@ -604,11 +611,25 @@ class Screen:
         """Drop the previous frame; the next flush redraws everything (after a child returns or a resize)."""
         self._prev = None
 
+    def redraw_rows(self, y0: int, y1: int) -> None:
+        """Force rows [y0, y1) to be written again next flush.
+
+        Sixel pixels sit underneath the text layer, so anything that has to clear a
+        picture (leaving the view that drew it) needs the cells rewritten: a cell with
+        the default background only covers the image when it is actually emitted.
+        """
+        if self._prev is None:
+            return
+        for y in range(max(0, y0), min(self.h, y1)):
+            self._prev[y] = [None] * self.w
+
     # ---- 刷新
     def flush(self) -> None:
+        self.repainted = set()
         if self._prev is None:
             write("\x1b[2J\x1b[H")
             self._prev = [[None] * self.w for _ in range(self.h)]
+            self.repainted = set(range(self.h))   # 2J 连像素一起擦了，整屏的图像都得重画
         out: list[str] = []
         last_style: int | None = None
         for y in range(self.h):
@@ -616,6 +637,7 @@ class Screen:
             self._normalize_row(cur)
             if cur == prev:
                 continue
+            self.repainted.add(y)
             # 整行重画，而不是只补“变了的几格”。
             # 终端里一个汉字占两格，只补半边、或把尾巴留给终端自己擦，
             # 宽字符、全角标点、反色高亮都会在原地留下半个字的残影
@@ -636,24 +658,43 @@ class Screen:
                 if style != last_style:
                     out.append(sgr(style))
                     last_style = style
-                if ch.isascii():
-                    # 连续的 ASCII（宽高都是 1 列，任何终端都一样）：一次定位整段输出。
-                    # 日志页这种满屏 ASCII 的视图，一行从 100 个 CUP 降到 1 个。
-                    run: list[str] = []
-                    while x < self.w:
-                        c = cur[x]
-                        if c is None or c[1] != style or not c[0].isascii():
-                            break
-                        run.append(c[0])
+                # 同风格的连续段一次定位整段写出：ASCII、框线、CJK 全走这条路。
+                # 日志页满屏 ASCII 一行从 100 个 CUP 降到 1 个，三栏里成片的汉字同理。
+                start = x
+                chars: list[str] = []
+                add_char = chars.append
+                wsum = 0
+                while x < self.w:
+                    c = cur[x]
+                    if c is None:      # 宽字符的第二格：_normalize_row 保证只跟在双宽字后面
                         x += 1
-                    out.append(f"\x1b[{y + 1};{x - len(run) + 1}H")
-                    out.append("".join(run))
+                        continue
+                    cch, cst = c
+                    if cst != style:
+                        break
+                    add_char(cch)
+                    w = char_width(cch)
+                    if w < 1:          # 组合字符这类零宽：按 1 列推进，别原地踏步
+                        w = 1
+                    wsum += w
+                    x += w
+                if wsum == x - start:
+                    out.append(f"\x1b[{y + 1};{start + 1}H")
+                    text = "".join(chars)
+                    if style == 0 and x >= self.w and not text.strip():
+                        # 行尾一整段默认样式的空格：EL 擦到行尾，别真写几十个空格
+                        out.append("\x1b[K")
+                    else:
+                        out.append(text)
                 else:
-                    # 非 ASCII（含框线、CJK）：仍然每字绝对定位，宽度算错的终端
-                    # 也不会把这一行后面的字累积顶出去（真机上整行被顶出去就是这么来的）
-                    out.append(f"\x1b[{y + 1};{x + 1}H")
-                    out.append(ch)
-                    x += 1
+                    # 表里的宽度和终端实际排版对不上（emoji 变体、ZWJ 序列）：退回逐字
+                    # 绝对定位。宁可多写几个 CUP，也不把这一行后面的字累积顶出去
+                    # （真机上整行被顶出去就是这么来的）。罕见路径，慢一点无所谓。
+                    cx = start
+                    for cch in chars:
+                        out.append(f"\x1b[{y + 1};{cx + 1}H")
+                        out.append(cch)
+                        cx += max(1, char_width(cch))
         if out:
             out.append("\x1b[0m")
             write("".join(out))

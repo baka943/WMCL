@@ -123,13 +123,16 @@ DEFAULTS = {
     # 退出界面时清主屏。默认 false：游戏日志由 logpipe 收进 TUI，
     # 主屏本来就没脏，再清一次只会把用户的 shell 历史擦掉。
     "clear_on_exit": False,
+    # 头像怎么画：auto = 终端支持 sixel 就用真像素，否则退回半块字符；
+    # blocks 强制半块字符；sixel 强制 sixel（格子尺寸问不到时仍会退回）。
+    "avatar": "auto",
 }
 
 # 首次运行时写进 settings.json 的键：只放用户真正会调的东西。
 # 身份一律来自 accounts.json 里的微软登录结果，settings 里不存任何用户名/令牌。
 SETTINGS_KEYS = ("source", "java_path", "memory_min", "memory_max",
                  "width", "height", "jvm_args", "env", "theme", "columns",
-                 "verify_window", "clear_on_exit")
+                 "verify_window", "clear_on_exit", "avatar")
 
 
 def ensure_settings() -> Path | None:

@@ -22,4 +22,12 @@ fi
 
 PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
+
+# 字节码缺失（发行包里 pyc 的版本 tag 跟本机 Python 对不上、或目录本来就只读）时，
+# 后台补一次 compileall：首跑还是要现场编译（约 190 ms），第二次起就命中 pyc。
+# 放进子 shell 再 & 脱离，exec 不会等它。
+if [ ! -d "$ROOT/wmcl/__pycache__" ]; then
+    ( "${WMCL_PYTHON:-python3}" -m compileall -q "$ROOT/wmcl" >/dev/null 2>&1 & )
+fi
+
 exec "${WMCL_PYTHON:-python3}" -m wmcl "$@"

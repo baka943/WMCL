@@ -20,7 +20,6 @@ import base64
 import hashlib
 import json
 import struct
-import urllib.request
 import zlib
 
 from .config import Paths
@@ -49,6 +48,8 @@ def _cache_dir():
 
 
 def _get(url: str) -> bytes:
+    # 只为真正联网取皮肤付 urllib 的 import（整条链 ~10 ms），离线棋盘格用不到
+    import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return r.read()

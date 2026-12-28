@@ -10,15 +10,13 @@ import subprocess
 import sys
 import unicodedata
 
-from . import __version__, auth, config, crash as crash_mod, instance as instance_cfg
+from . import __version__, config, crash as crash_mod, instance as instance_cfg
 from .config import Paths
-from .doctor import run as run_doctor
-from .java import ensure_java, java_major, required_major
-from .launch import launch
-from .loaders import install_fabric, install_neoforge
-from .meta import Meta
-from .net import Downloader, DownloadError
-from .install import install_vanilla
+
+# 重型模块（meta / net / install / loaders / launch / java / doctor / auth）一律在用到它的
+# 子命令里就地 import：裸 `wmcl` 进 TUI 只该付 argparse + config 的钱，不该顺带把
+# install、loaders 这些各占 30-40 ms 的链连根拔起。模块已进 sys.modules，重复 import 是
+# 一次字典查找，不走磁盘。
 
 
 def _pad(s: str, width: int) -> str:
@@ -27,7 +25,10 @@ def _pad(s: str, width: int) -> str:
     return s + " " * max(0, width - w)
 
 
-def _meta(args) -> tuple[Meta, Downloader]:
+def _meta(args) -> tuple:
+    from .meta import Meta
+    from .net import Downloader
+
     dl = Downloader(mirror=(args.source != "official"))
     return Meta(dl), dl
 
@@ -81,6 +82,8 @@ def cmd_versions(args) -> int:
 
 
 def cmd_list(args) -> int:
+    from .meta import Meta
+    from .net import Downloader
     rows = Meta(Downloader()).installed()
     if not rows:
         print("No versions installed yet")
@@ -92,12 +95,14 @@ def cmd_list(args) -> int:
 
 
 def cmd_install(args) -> int:
+    from .install import install_vanilla
     meta, dl = _meta(args)
     install_vanilla(args.version, dl, meta, progress=_bar)
     return 0
 
 
 def cmd_fabric(args) -> int:
+    from .loaders import install_fabric
     meta, dl = _meta(args)
     loader = args.loader
     if not loader or loader == "latest":
@@ -109,6 +114,8 @@ def cmd_fabric(args) -> int:
 
 
 def cmd_neoforge(args) -> int:
+    from .java import ensure_java, java_major, required_major
+    from .loaders import install_neoforge
     meta, dl = _meta(args)
     ver = args.version
     if not ver or ver == "latest":
@@ -130,6 +137,8 @@ def cmd_neoforge(args) -> int:
 
 
 def cmd_launch(args) -> int:
+    from . import auth
+    from .launch import launch
     meta, _ = _meta(args)
     settings = config.load_settings()
     inst_dir, ver_id, _inst = instance_cfg.resolve(args.version)
@@ -167,6 +176,7 @@ def cmd_launch(args) -> int:
 # ---------------------------------------------------------------- 账号
 
 def cmd_login(args) -> int:
+    from . import auth
     try:
         client_id, source = auth.resolve_client_id(args.client_id)
     except auth.MissingClientId as exc:
@@ -181,6 +191,7 @@ def cmd_login(args) -> int:
 
 
 def cmd_accounts(args) -> int:
+    from . import auth
     store = auth.load_store()
     if not store["accounts"]:
         print("No accounts yet. Run: wmcl login")
@@ -193,6 +204,7 @@ def cmd_accounts(args) -> int:
 
 
 def cmd_switch(args) -> int:
+    from . import auth
     store = auth.load_store()
     hit = [a for a in store["accounts"]
            if a["uuid"] == args.who or a["name"].lower() == args.who.lower()]
@@ -205,6 +217,7 @@ def cmd_switch(args) -> int:
 
 
 def cmd_logout(args) -> int:
+    from . import auth
     store = auth.load_store()
     target = args.who
     if target:
@@ -383,6 +396,7 @@ def _instance_set(vid: str, args) -> int:
 
 
 def cmd_doctor(args) -> int:
+    from .doctor import run as run_doctor
     meta, _ = _meta(args)
     settings = config.load_settings()
     return run_doctor(args.vid, meta, settings)
@@ -536,7 +550,11 @@ def main(argv: list[str] | None = None) -> int:
         args.source = config.load_settings().get("source", "mirror")
     try:
         return args.func(args)
-    except (DownloadError, RuntimeError) as exc:
+    except Exception as exc:
+        # DownloadError 属于 net，只为异常分支付一次 import
+        from .net import DownloadError
+        if not isinstance(exc, (DownloadError, RuntimeError)):
+            raise
         print(f"\n[error] {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:
