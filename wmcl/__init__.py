@@ -5,7 +5,7 @@
 BMCLAPI first, native Wayland, per-instance JVM args, Microsoft sign-in.
 """
 
-__version__ = "1.24.18"
+__version__ = "1.24.19"
 
 # 包级 re-export 一律走 PEP 562 的模块 __getattr__：谁真的伸手拿再去导入。
 # 原来这里是三行即时 re-export，于是 `import wmcl.ansi` 都会先把 meta + net

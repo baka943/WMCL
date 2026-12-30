@@ -865,7 +865,7 @@ class TUI:
                 tail = f"{state} {self._size(m['size'])}"
                 head = ("▸ " if sel else "  ") + m["name"]
                 pad = max(1, iw - dwidth(head) - dwidth(tail) - 1)
-                scr.put(x, y, fit(head + " " * pad + tail, iw), BOLD if sel else 0)
+                scr.put(x, y, fit(head + " " * pad + tail, iw), (BOLD | REVERSE) if sel else 0)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
@@ -1556,7 +1556,7 @@ class TUI:
             shown = label + extra
             if dwidth(shown) > w:
                 shown = label
-            scr.put(x, y, fit(shown, w), BOLD if selected else 0)
+            scr.put(x, y, fit(shown, w), (BOLD | REVERSE) if selected else 0)
 
     # ---- 右栏：上框「实例信息」，下框「模组信息」
     def _draw_right(self, pos: dict, ri: int, mh: int) -> None:
@@ -2304,7 +2304,7 @@ class TUI:
                         break
                     scr.put(body_x, y0 + 3 + r,
                             fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
-                            BOLD if i == sel else 0)
+                            (BOLD | REVERSE) if i == sel else 0)
                 if not view:
                     scr.put(body_x, y0 + 3, clip(" " + text.tf("pick.no_match", q=filt),
                                                  body_w), WARN)
