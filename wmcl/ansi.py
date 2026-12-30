@@ -167,13 +167,14 @@ DEFAULT_ROLES = {
 }
 _ROLES = dict(DEFAULT_ROLES)
 
-# 界面里用到的 6 个样式常量；set_palette() 会重新绑定它们。
+# 界面里用到的样式常量；set_palette() 会重新绑定它们。
 TITLE = 0
 OK = 0
 WARN = 0
 ERR = 0
 MUTED = 0
 LABEL = 0
+SELECT = 0        # 列表选中行：btop 式灰底 + 亮字，不用 REVERSE 翻转
 
 
 def set_palette(roles: dict | None = None) -> dict:
@@ -183,7 +184,7 @@ def set_palette(roles: dict | None = None) -> dict:
     truecolor; only 16-color terminals fall back to indexed colors (indexed colors cannot
     express arbitrary colors).
     """
-    global _ROLES, TITLE, OK, WARN, ERR, MUTED, LABEL
+    global _ROLES, TITLE, OK, WARN, ERR, MUTED, LABEL, SELECT
     _ROLES = dict(DEFAULT_ROLES)
     for k, v in (roles or {}).items():
         if v:
@@ -192,6 +193,7 @@ def set_palette(roles: dict | None = None) -> dict:
         TITLE, OK, WARN, ERR = (palette("title") | BOLD, palette("ok"),
                                 palette("warn"), palette("err") | BOLD)
         MUTED, LABEL = palette("muted"), palette("label") | BOLD
+        SELECT = fg(7) | bg(8) | BOLD
     else:
         TITLE = rgb(_ROLES["title"], extra=BOLD)
         OK = rgb(_ROLES["ok"])
@@ -199,6 +201,7 @@ def set_palette(roles: dict | None = None) -> dict:
         ERR = rgb(_ROLES["err"], extra=BOLD)
         MUTED = rgb(_ROLES["muted"])
         LABEL = rgb(_ROLES["label"], extra=BOLD)
+        SELECT = rgb(_ROLES["label"], (90, 90, 90), extra=BOLD)
     return dict(_ROLES)
 
 

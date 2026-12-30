@@ -48,7 +48,7 @@ from . import (__version__, config, crash as crash_mod, instance as instance_cfg
                logpipe, skin, tailfile, text)
 from . import sixel as sixel_mod
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
-                   BOLD, LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
+                   BOLD, LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, SELECT, TITLE, UP, WARN,
                    Screen, Term, char_width, clip, crop_around, dwidth, fit,
                    rgb, tail_fit, wrap)
 from . import ansi, theme
@@ -94,7 +94,7 @@ def _resync_styles() -> None:
     them, hence globals().
     """
     g = globals()
-    for name in ("TITLE", "OK", "WARN", "ERR", "MUTED", "LABEL"):
+    for name in ("TITLE", "OK", "WARN", "ERR", "MUTED", "LABEL", "SELECT"):
         g[name] = getattr(ansi, name)
 
 # 底栏快捷键：一段一个（键, 说明），键名用标题色高亮、说明灰字，跟 btop 一样。
@@ -462,11 +462,20 @@ class _Rows:
     def room(self) -> bool:
         return self.w > 0 and self.y <= self.max_y
 
-    def line(self, text: str, style: int = 0, indent: str = " ") -> None:
+    def line(self, text: str, style: int = 0, indent: str = " ",
+             align: str = "left") -> None:
         """One line of text, indented one column by default; pass indent="" to disable.
+
+        align="center" drops the indent and centers the text inside the box width,
+        matching the centered avatar above it.
         """
         if self.room:
-            self.tui.scr.put(self.x, self.y, clip(indent + text, self.w), style)
+            if align == "center":
+                s = clip(text, self.w)
+                x = self.x + max(0, (self.w - dwidth(s)) // 2)
+                self.tui.scr.put(x, self.y, s, style)
+            else:
+                self.tui.scr.put(self.x, self.y, clip(indent + text, self.w), style)
         self.y += 1
 
     def kv(self, key: str, val: str, style: int = 0, key_w: int = 5) -> None:
@@ -863,9 +872,12 @@ class TUI:
                 sel = i == self.mod_sel
                 state = text.t("word.enabled") if m["enabled"] else text.t("word.disabled")
                 tail = f"{state} {self._size(m['size'])}"
-                head = ("▸ " if sel else "  ") + m["name"]
-                pad = max(1, iw - dwidth(head) - dwidth(tail) - 1)
-                scr.put(x, y, fit(head + " " * pad + tail, iw), (BOLD | REVERSE) if sel else 0)
+                head_full = ("▸ " if sel else "  ") + m["name"]
+                # 右侧状态/大小列优先保留：名字超长时裁名字，不能把尾巴挤出框
+                tail_dw = dwidth(tail)
+                head = clip(head_full, max(2, iw - tail_dw - 1))
+                pad = max(1, iw - dwidth(head) - tail_dw)
+                scr.put(x, y, fit(head + " " * pad + tail, iw), SELECT if sel else 0)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
@@ -1437,11 +1449,11 @@ class TUI:
                           self._ensure_avatar(), aw)
         rows.skip(4)
         rows.line(acc["name"] if acc else text.t("acct.none"),
-                  LABEL if acc else WARN, indent="")
+                  LABEL if acc else WARN, align="center")
         label, style = self._account_badge(acc, rows.w)
-        rows.line(label, style, indent="")
+        rows.line(label, style, align="center")
         rows.line(text.tf("left.account_no", n=len(auth.load_store()["accounts"])),
-                  MUTED, indent="")
+                  MUTED, align="center")
         rows.skip(1)
 
     def _account_badge(self, acc: dict | None, w: int) -> tuple[str, int]:
@@ -1553,10 +1565,11 @@ class TUI:
             selected = i == self.sel
             label = ("▸ " if selected else "  ") + row["dir"]
             extra = f" → {row['version']}" if row["version"] != row["dir"] else ""
-            shown = label + extra
-            if dwidth(shown) > w:
-                shown = label
-            scr.put(x, y, fit(shown, w), (BOLD | REVERSE) if selected else 0)
+            # 右侧版本号优先保留：实例名超长时裁名字
+            if extra:
+                label = clip(label, max(2, w - dwidth(extra)))
+            shown = fit(label + extra, w)
+            scr.put(x, y, shown, SELECT if selected else 0)
 
     # ---- 右栏：上框「实例信息」，下框「模组信息」
     def _draw_right(self, pos: dict, ri: int, mh: int) -> None:
@@ -2304,7 +2317,7 @@ class TUI:
                         break
                     scr.put(body_x, y0 + 3 + r,
                             fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
-                            (BOLD | REVERSE) if i == sel else 0)
+                            SELECT if i == sel else 0)
                 if not view:
                     scr.put(body_x, y0 + 3, clip(" " + text.tf("pick.no_match", q=filt),
                                                  body_w), WARN)
@@ -2316,7 +2329,9 @@ class TUI:
                         clip(line, max(1, win_w - 2)), MUTED)
                 scr.flush()
                 term.cursor(True)              # 每帧补一次：任何路径关了光标都在这儿拉回来
-                term.move(y0 + 1, min(body_x + dwidth(shown), x0 + win_w - 2))
+                # 空过滤时占位灰字只是提示，真光标仍钉在输入行最左；有字时跟到末尾
+                cur_col = 0 if not filt else dwidth(shown)
+                term.move(y0 + 1, min(body_x + cur_col, x0 + win_w - 2))
                 key = term.key(0.5)
                 if key is None:                 # 没按键：顺手把顶栏时钟走一格
                     if modal:
