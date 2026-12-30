@@ -48,7 +48,7 @@ from . import (__version__, config, crash as crash_mod, instance as instance_cfg
                logpipe, skin, tailfile, text)
 from . import sixel as sixel_mod
 from .ansi import (BACKSPACE, CTRL_C, CTRL_D, CTRL_R, DELETE, DOWN, END, ENTER, ERR, ESC, HOME,
-                   LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
+                   BOLD, LABEL, LEFT, MUTED, OK, PGDN, PGUP, REVERSE, RIGHT, TITLE, UP, WARN,
                    Screen, Term, char_width, clip, crop_around, dwidth, fit,
                    rgb, tail_fit, wrap)
 from . import ansi, theme
@@ -865,7 +865,7 @@ class TUI:
                 tail = f"{state} {self._size(m['size'])}"
                 head = ("▸ " if sel else "  ") + m["name"]
                 pad = max(1, iw - dwidth(head) - dwidth(tail) - 1)
-                scr.put(x, y, fit(head + " " * pad + tail, iw), REVERSE if sel else 0)
+                scr.put(x, y, fit(head + " " * pad + tail, iw), BOLD if sel else 0)
         if self.msg and time.time() - self.msg_at < 4:
             scr.put(1, h - 1, fit(" " + self.msg, w - 1), WARN)
         else:
@@ -1200,8 +1200,8 @@ class TUI:
             scr.put(x + w - 1, y + i, "│", MUTED)
         scr.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", MUTED)
         if title:
-            # 标题紧贴左上角，后面空一格接顶边线（┌Users ────┐）
-            head = f"{title} "
+            # 标题两侧各留一格，嵌在顶边线中间（┌ Users ────┐）
+            head = f" {title} "
             scr.put(x + 1, y, head, TITLE if accent is None else accent)
         if extra:
             tail = f" {extra} "
@@ -1432,7 +1432,9 @@ class TUI:
         """Avatar is 8 columns x 4 rows filling the top four rows; account info always goes below it.
         """
         acc = auth.active_account()
-        self._draw_avatar(rows.x, rows.y, self._ensure_avatar(), min(8, rows.w))
+        aw = min(8, rows.w)
+        self._draw_avatar(rows.x + max(0, (rows.w - aw) // 2), rows.y,
+                          self._ensure_avatar(), aw)
         rows.skip(4)
         rows.line(acc["name"] if acc else text.t("acct.none"),
                   LABEL if acc else WARN, indent="")
@@ -1554,7 +1556,7 @@ class TUI:
             shown = label + extra
             if dwidth(shown) > w:
                 shown = label
-            scr.put(x, y, fit(shown, w), REVERSE if selected else 0)
+            scr.put(x, y, fit(shown, w), BOLD if selected else 0)
 
     # ---- 右栏：上框「实例信息」，下框「模组信息」
     def _draw_right(self, pos: dict, ri: int, mh: int) -> None:
@@ -2302,7 +2304,7 @@ class TUI:
                         break
                     scr.put(body_x, y0 + 3 + r,
                             fit(("▸ " if i == sel else "  ") + view[i][0], body_w),
-                            REVERSE if i == sel else 0)
+                            BOLD if i == sel else 0)
                 if not view:
                     scr.put(body_x, y0 + 3, clip(" " + text.tf("pick.no_match", q=filt),
                                                  body_w), WARN)
