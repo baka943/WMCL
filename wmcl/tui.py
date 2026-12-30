@@ -1380,9 +1380,11 @@ class TUI:
 
         if self.view() == "log":
             self._draw_log(w, h)
+            self._draw_clock()
             return
         if self.view() != "main":
             self._draw_mods(w, h)
+            self._draw_clock()
             return
 
         scr.clear()
