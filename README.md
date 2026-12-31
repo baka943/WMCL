@@ -31,6 +31,38 @@ Contact: **gzmn@vip.qq.com**
 
 ---
 
+## v1.24.23 改了什么（选中行反白配色纳入主题角色，可被主题文件覆盖）
+
+选中行高亮（反白）原来在 `ansi` 里写死前景亮白、背景灰 `(90,90,90)`，主题换色时它不跟着
+变。现在拆成两个主题角色，跟 title/ok/warn 那组一样走 `set_palette()`：
+
+- `sel_fg`：选中行前景，默认 `(215,215,215)`
+- `sel_bg`：选中行背景，默认 `(90,90,90)`
+
+主题 JSON 里可直接写这两个角色；`highlight` / `selection` / `selected` / `on_selection`
+等别名会分别折到 `sel_bg` / `sel_fg`。noctalia 模板 `contrib/noctalia/wmcl-palette.json`
+也补了这两行（前景取 on_surface、背景取 outline）。内置默认观感不变；主题热重载（`e`）后
+选中行配色跟着一起换。
+
+## v1.24.22 改了什么（包内不再带 pyc，减包体）
+
+发行包不再打进 `__pycache__` / `*.pyc`：之前打包前 `compileall` 生成的 25 个字节码
+占了大头，去掉后包体明显变小。字节码本来就跟 Python magic version 绑定，跨版本对不上
+照样要重编，带在包里收益有限。
+
+- `bin/wmcl` 本来就有兜底：发行包缺 `__pycache__` 时，在子 shell 后台跑一次
+  `compileall`（脱离进程，`exec` 不等它）；首跑现场编译约 190 ms，第二次起命中 pyc。
+- 安装目录只读时编译写不进去会静默降级，每次解释 `.py`，功能不受影响，只是首跑慢一点。
+- 打包配方改为排除 `__pycache__/` 与 `*.pyc`，不再预先 `compileall`。
+
+## v1.24.21 改了什么（全屏模组/日志页顶栏时钟不再被 clear 抹掉）
+
+全屏模组页、日志页整屏重绘时先 `scr.clear()` 清屏，而这两个视图没有像主界面那样
+把右上角的版本号 + 时钟写回第 0 行。按键上下切换触发整屏重绘后，时钟会被抹掉，
+要等下一个空闲 tick（最多 1 秒）才由 `_draw_clock()` 补回来。现在 `draw()` 在
+log / mods 两个全屏分支画完后都补调一次 `_draw_clock()`，重绘帧本身就带时钟；
+`test_tui.py` 新增模组页顶栏时钟还在的断言。
+
 ## v1.24.20 改了什么（选中行 btop 灰条；账号信息居中；搜索框光标；尾部列不被裁）
 
 四处 TUI 打磨：
@@ -135,9 +167,9 @@ v1.22.1 只把连续的 ASCII 合成一段（`[r;cH` + 一整串），理由是
   `skin.py` 的 `urllib.request` 挪进 `_get()`——离线账号画棋盘格根本不用联网。
 - 三个数字：首字节 130 → **99 ms**，首帧 187 → **150 ms**，RSS 不变（14 MB）。
 
-打包配方也跟着改了：**把 `__pycache__` 一起打进 zip**（`python3 -m compileall -q wmcl`，
-532 KB）。首跑现场编译 8586 行值 190 ms，只有 pyc 的 magic 跟运行时的 Python 版本对得上
-才生效，对不上时 CPython 自己会重编，不会错。
+打包配方当时把 `__pycache__` 一起打进 zip（`python3 -m compileall -q wmcl`，532 KB）；
+**v1.24.22 起包内不再带 pyc**（见上），首跑由 `bin/wmcl` 后台兜底编译，第二次起命中 pyc。
+pyc 的 magic 跟运行时 Python 版本对不上时 CPython 自己会重编，不会错。
 
 ## v1.24.0 改了什么（快捷键提示走 btop 那一套）
 

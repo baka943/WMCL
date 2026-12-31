@@ -5,5 +5,7 @@
   "warn": "{{ colors.tertiary.default.hex | lighten 20 }}",
   "err": "{{ colors.error.default.hex }}",
   "muted": "{{ colors.outline.default.hex }}",
-  "label": "{{ colors.on_surface.default.hex }}"
+  "label": "{{ colors.on_surface.default.hex }}",
+  "sel_fg": "{{ colors.on_surface.default.hex }}",
+  "sel_bg": "{{ colors.outline.default.hex }}"
 }

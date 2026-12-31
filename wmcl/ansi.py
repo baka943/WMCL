@@ -164,6 +164,8 @@ DEFAULT_ROLES = {
     "err": (255, 95, 95),
     "muted": (128, 128, 128),
     "label": (215, 215, 215),
+    "sel_fg": (215, 215, 215),      # 选中行前景（反白高亮）
+    "sel_bg": (90, 90, 90),         # 选中行背景（反白高亮）
 }
 _ROLES = dict(DEFAULT_ROLES)
 
@@ -201,7 +203,7 @@ def set_palette(roles: dict | None = None) -> dict:
         ERR = rgb(_ROLES["err"], extra=BOLD)
         MUTED = rgb(_ROLES["muted"])
         LABEL = rgb(_ROLES["label"], extra=BOLD)
-        SELECT = rgb(_ROLES["label"], (90, 90, 90), extra=BOLD)
+        SELECT = rgb(_ROLES["sel_fg"], _ROLES["sel_bg"], extra=BOLD)
     return dict(_ROLES)
 
 

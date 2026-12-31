@@ -28,7 +28,8 @@ from pathlib import Path
 
 from . import ansi
 
-ROLES = ("title", "accent", "ok", "warn", "err", "muted", "label")
+ROLES = ("title", "accent", "ok", "warn", "err", "muted", "label",
+         "sel_fg", "sel_bg")
 
 # noctalia / 终端调色板里的名字 → WMCL 的角色
 _ALIAS = {
@@ -48,6 +49,15 @@ _ALIAS = {
     "white": "label",
     "bright_black": "muted",
     "bright_white": "label",
+    # 选中行（反白高亮）别名
+    "selection": "sel_bg",
+    "selected": "sel_bg",
+    "highlight": "sel_bg",
+    "selection_bg": "sel_bg",
+    "selected_bg": "sel_bg",
+    "on_selection": "sel_fg",
+    "selection_fg": "sel_fg",
+    "selected_fg": "sel_fg",
 }
 
 # palette JSON 的 Material 字段 → WMCL 角色（terminal 缺席时的兜底）
